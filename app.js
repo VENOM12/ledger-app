@@ -279,6 +279,7 @@ if(state.invoiceSettings.defaultLogo===undefined) state.invoiceSettings.defaultL
 if(state.invoiceSettings.defaultBankDetails===undefined) state.invoiceSettings.defaultBankDetails = "";
 if(!Array.isArray(state.distributorItems)) state.distributorItems = [];
 if(!state.distributorName) state.distributorName = "";
+if(!Array.isArray(state.importItems)) state.importItems = [];
 
 let ui = { tab: "dashboard", period: "Month", stockFilter: "In Stock", stockCategoryFilter: "All", search: "", detailItemId: null, chartType: "line" };
 let licenseExpiresAt = null; // shown next to "Saved locally" in the sidebar once known
@@ -408,6 +409,7 @@ const ICONS = {
   download: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
   pencil: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>`,
+  globe: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z"/></svg>`,
   layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
   mail: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>`,
   refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>`,
@@ -505,7 +507,7 @@ function render(){
         ${navBtn("analytics","trend","Analytics")}
         ${navBtn("stock","stock","Stock")}
         ${navBtn("orders","cart","Confirmed Orders")}
-        ${navBtn("distributor","layers","Distributor Orders", distributorDueSoonCount())}
+        ${navBtn("imports","globe","Imports", importsOverdueCount())}
         ${navBtn("sold","tag","Sold", state.pendingSales.length)}
         ${navBtn("add","plus","Add Stock")}
         ${navBtn("expenses","cash","Expenses")}
@@ -563,7 +565,7 @@ function setTab(tab){
 function renderTopbar(){
   const bar = document.getElementById("topbar");
   if(!bar) return;
-  const titles = { dashboard: "Dashboard", analytics: "Analytics", stock: "Stock", add: "Add Stock", sold: "Sold", orders: "Confirmed Orders", expenses: "Expenses", "vcc-tracker": "Card Tracker", "address-tracker": "Address Tracker", "profile-builder": "Profile Builder", "invoices": "Invoice Generator" };
+  const titles = { dashboard: "Dashboard", analytics: "Analytics", stock: "Stock", add: "Add Stock", sold: "Sold", orders: "Confirmed Orders", imports: "Imports", expenses: "Expenses", "vcc-tracker": "Card Tracker", "address-tracker": "Address Tracker", "profile-builder": "Profile Builder", "invoices": "Invoice Generator" };
   let heading;
   if(ui.detailItemId){
     const item = state.items.find(i=>i.id===ui.detailItemId);
@@ -614,7 +616,7 @@ function renderView(){
   else if(ui.tab==="add"){ view.innerHTML = addFormHTML(); attachAddEvents(); }
   else if(ui.tab==="stock"){ view.innerHTML = stockListHTML(); attachStockEvents(); }
   else if(ui.tab==="orders"){ view.innerHTML = ordersHTML(); attachOrdersEvents(); }
-  else if(ui.tab==="distributor"){ view.innerHTML = distributorHTML(); attachDistributorEvents(); }
+  else if(ui.tab==="imports"){ view.innerHTML = importsHTML(); attachImportsEvents(); }
   else if(ui.tab==="sold"){ view.innerHTML = soldHTML(); attachSoldEvents(); }
   else if(ui.tab==="expenses"){ view.innerHTML = expensesHTML(); attachExpensesEvents(); }
   else if(ui.tab==="vcc-tracker"){ view.innerHTML = vccTrackerHTML(); attachVccTrackerEvents(); }
@@ -652,16 +654,15 @@ function dashboardHTML(){
     p.retailer!=="Pokemon Center" && !p.addedToStockId && p.status!=="cancelled" && inPeriod(p.orderDate)
   );
   const pendingOrdersSpent = immediateChargeOrdersInPeriod.reduce((s,p)=>s+(p.price||0),0);
-  // A distributor payment is real inventory cash-out the moment it's
-  // actually paid — logged with its own date, so marking one paid or
-  // partially paid updates Total Spent for whichever period that payment
-  // date falls into, same as any other purchase.
-  const distributorSpentInPeriod = distributorPaymentsInPeriod(inPeriod);
+  // Imports not yet received are already paid for (item + duty + VAT +
+  // reshipper fees), so they count as spend from the order date. Once
+  // received they're a Stock item instead, so nothing is counted twice.
+  const importsSpentInPeriodTotal = importsSpentInPeriod(inPeriod);
   const salesInPeriod = [];
   state.items.forEach(item => item.sales.forEach(s => { if(inPeriod(s.saleDate)) salesInPeriod.push({sale:s, item}); }));
   const expensesInPeriod = (state.expenses||[]).filter(e => inPeriod(e.date));
 
-  const inventorySpent = purchasesInPeriod.reduce((s,i)=>s+totalCost(i),0) + pendingOrdersSpent + distributorSpentInPeriod;
+  const inventorySpent = purchasesInPeriod.reduce((s,i)=>s+totalCost(i),0) + pendingOrdersSpent + importsSpentInPeriodTotal;
   const totalExpenses = expensesInPeriod.reduce((s,e)=>s+(e.amount||0),0);
   // Total Spent is now the full "money out" picture — inventory purchases
   // plus running costs — not just inventory alone.
@@ -763,7 +764,7 @@ function dashboardHTML(){
       ${miniCard("percent","Sell-Through", sellThrough.toFixed(0)+"%", "var(--green)","var(--green-bg)")}
       ${miniCard("layers","Products In-Stock", ""+activeStock, "var(--gold)","var(--gold-bg)")}
       ${miniCard("mail","Confirmed Orders", ""+pendingDeliveryCount, "var(--magenta)","var(--magenta-bg)")}
-      ${distributorOutstandingOwed()>0 ? miniCard("cash","Owed to Distributor", fmtMoney(distributorOutstandingOwed()), "var(--red)","var(--red-bg)") : ""}
+      ${importsOutstandingValue()>0 ? miniCard("globe","Imports On The Way", fmtMoney(importsOutstandingValue()), "var(--violet)","var(--violet-bg)") : ""}
     </div>
 
     <div class="section-title">Most Profitable Items</div>
@@ -2696,927 +2697,439 @@ function renderAllOrdersResults(){
 }
 
 /* ============================================================
-   DISTRIBUTOR ORDERS — products ordered through a partnered shop
-   that buys from the distributor on Brodie's behalf. Distinct from
-   the regular Orders tab (which tracks retailer emails) since these
-   never arrive as emails at all, and have their own per-product
-   payment/delivery due dates, partial-payment tracking, and
-   allocation cuts that regular orders don't need.
+   IMPORTS — orders placed abroad (replaces the old Distributor Orders
+   tab). Each import tracks the product, whether it ships direct or via
+   a reshipper, and every fee that gets added on top (shipping, customs
+   duty, import VAT, courier handling, reshipper service + forwarding
+   fees). When it arrives it lands in Stock at its full landed cost per
+   unit, so profit figures include everything the import really cost.
    ============================================================ */
 
-let distributorUI = { sort: "deliveryDue", filter: "open", search: "", view: "list", calendarMonth: todayISO().slice(0,7) };
+const IMPORT_STATUSES = [
+  ["ordered","Ordered"], ["at_reshipper","At Reshipper"], ["in_transit","In Transit"], ["delivered","Arrived"]
+];
+// [key, label, reshipperOnly]
+const IMPORT_FEE_FIELDS = [
+  ["shippingFee","Shipping (store to you / reshipper)", false],
+  ["customsDuty","Import duty / customs", false],
+  ["importVat","Import VAT", false],
+  ["handlingFee","Courier / clearance handling fee", false],
+  ["reshipperFee","Reshipper service fee", true],
+  ["reshipperShipping","Reshipper forwarding / international shipping", true],
+  ["otherFees","Other fees", false]
+];
 
-function distributorItemQty(d){ return d.quantityAllocated!=null ? d.quantityAllocated : d.quantityOrdered; }
-function distributorItemTotalCost(d){ return distributorItemQty(d) * (d.costPerUnit||0); }
-// The payment log (one entry per actual payment made, each with its own
-// date and amount) is the real source of truth once it exists. An item
-// saved before this log existed only has the old flat amountPaid number,
-// so that's kept as a fallback rather than losing/zeroing out its history.
-function distributorItemAmountPaid(d){
-  if(Array.isArray(d.paymentLog) && d.paymentLog.length) return d.paymentLog.reduce((s,p)=>s+(p.amount||0),0);
-  return d.amountPaid||0;
+let importsUI = { filter: "open", search: "" };
+let importFormState = null, importModalId = null;
+
+function importQty(d){ return d.quantity||0; }
+function importItemsCost(d){ return importQty(d) * (d.costPerUnit||0); }
+function importFeeBreakdown(d){
+  return IMPORT_FEE_FIELDS
+    .filter(([key,,resOnly])=>(!resOnly || d.usesReshipper) && (parseFloat(d[key])||0)>0)
+    .map(([key,label])=>({key,label,amount:parseFloat(d[key])||0}));
 }
-// Payment status is derived from the log rather than stored separately —
-// a stored status could drift out of sync with the actual payments; a
-// derived one never can.
-function distributorItemPaymentStatus(d){
-  const total = distributorItemTotalCost(d);
-  const paid = distributorItemAmountPaid(d);
-  if(total<=0.004) return "paid";
-  if(paid >= total - 0.004) return "paid";
-  if(paid > 0.004) return "partial";
-  return "unpaid";
+function importFeesTotal(d){ return importFeeBreakdown(d).reduce((s,f)=>s+f.amount,0); }
+function importLandedTotal(d){ return importItemsCost(d) + importFeesTotal(d); }
+function importLandedPerUnit(d){ const q = importQty(d); return q>0 ? importLandedTotal(d)/q : 0; }
+function importExpectedProfit(d){
+  return (d.resalePerUnit>0) ? (d.resalePerUnit - importLandedPerUnit(d)) * importQty(d) : null;
 }
-function distributorItemAmountOwed(d){ return Math.max(0, distributorItemTotalCost(d) - distributorItemAmountPaid(d)); }
-// Positive only when more has been paid than the item's CURRENT total cost
-// — the normal way this happens is an allocation getting cut after a
-// payment was already made against the original, larger quantity, which
-// leaves a credit/refund owed back rather than the other way around.
-function distributorItemOverpaidAmount(d){
-  const over = distributorItemAmountPaid(d) - distributorItemTotalCost(d);
-  return over > 0.004 ? over : 0;
+function importIsOverdue(d){ return !d.delivered && !!d.expectedArrival && d.expectedArrival < todayISO(); }
+function importsOverdueCount(){ return (state.importItems||[]).filter(importIsOverdue).length; }
+function importRemainingQty(d){ return Math.max(0, importQty(d) - (d.quantityReceived||0)); }
+// Money already paid out for imports that haven't reached Stock yet — the
+// part that has arrived is counted through its Stock item instead, so
+// nothing is counted twice.
+function importsOutstandingValue(){
+  return (state.importItems||[]).filter(d=>!d.delivered).reduce((s,d)=>s+importRemainingQty(d)*importLandedPerUnit(d),0);
 }
-function distributorItemExpectedProfit(d){ return ((d.rrp||0) - (d.costPerUnit||0)) * distributorItemQty(d); }
-function distributorItemROI(d){ return d.costPerUnit>0 ? (((d.rrp||0)-d.costPerUnit)/d.costPerUnit)*100 : 0; }
-function distributorItemIsOverduePayment(d){
-  if(distributorItemPaymentStatus(d)==="paid" || !d.paymentDueDate) return false;
-  const today = new Date(); today.setHours(0,0,0,0);
-  return new Date(d.paymentDueDate+"T00:00:00") < today;
-}
-// Mirrors the payment-overdue check, but for the delivery side — these are
-// deliberately two separate signals (money owed vs. goods not arrived),
-// never combined into one "something's wrong" flag.
-function distributorItemIsOverdueDelivery(d){
-  if(d.delivered || !d.deliveryDueDate) return false;
-  const today = new Date(); today.setHours(0,0,0,0);
-  return new Date(d.deliveryDueDate+"T00:00:00") < today;
-}
-// Nav-badge count — ONLY overdue payments. A delivery date a few days out,
-// or a payment simply due soon but not yet late, is normal and expected —
-// surfacing those in the sidebar made the badge light up almost
-// permanently, which defeats the point of a badge. Overdue delivery is
-// still visible inside the tab itself (row flag + Overdue filter), just
-// not pushed into the nav.
-function distributorDueSoonCount(){
-  return (state.distributorItems||[]).filter(d=>!d.delivered && distributorItemIsOverduePayment(d)).length;
+function importsSpentInPeriod(inPeriodFn){
+  return (state.importItems||[]).filter(d=>!d.delivered && inPeriodFn(d.orderDate||d.dateAdded))
+    .reduce((s,d)=>s+importRemainingQty(d)*importLandedPerUnit(d),0);
 }
 
-function sortedDistributorItems(){
-  let items = (state.distributorItems||[]).slice();
-  if(distributorUI.filter==="open") items = items.filter(d=>!d.delivered);
-  else if(distributorUI.filter==="delivered") items = items.filter(d=>d.delivered);
-  else if(distributorUI.filter==="overdue") items = items.filter(d=>!d.delivered && (distributorItemIsOverduePayment(d) || distributorItemIsOverdueDelivery(d)));
-  if(distributorUI.search){
-    const q = distributorUI.search.toLowerCase();
-    items = items.filter(d=>
-      (d.name||"").toLowerCase().includes(q) ||
-      (d.category||"").toLowerCase().includes(q) ||
-      (d.orderReference||"").toLowerCase().includes(q)
-    );
-  }
-  // Deliberately NOT sorted by when they were entered — the whole point
-  // raised directly is that items from the same distributor routinely
-  // arrive at wildly different times, so the default view sorts by each
-  // product's own due date instead, soonest first, with anything that
-  // has no date pushed to the very end rather than floating awkwardly at
-  // the top.
-  const dateOrInfinity = v => v ? new Date(v+"T00:00:00").getTime() : Infinity;
-  if(distributorUI.sort==="deliveryDue") items.sort((a,b)=>dateOrInfinity(a.deliveryDueDate)-dateOrInfinity(b.deliveryDueDate));
-  else if(distributorUI.sort==="paymentDue") items.sort((a,b)=>dateOrInfinity(a.paymentDueDate)-dateOrInfinity(b.paymentDueDate));
-  else items.sort((a,b)=>new Date(b.dateAdded)-new Date(a.dateAdded));
-  return items;
-}
-
-function distributorPaymentChip(d){
-  const status = distributorItemPaymentStatus(d);
-  const map = {
-    paid: ["chip-delivered","Paid"],
-    partial: ["chip-shipped", `Partial · ${fmtMoney(distributorItemAmountPaid(d))} of ${fmtMoney(distributorItemTotalCost(d))}`],
-    unpaid: ["chip-cancelled","Unpaid"]
-  };
-  const [cls,label] = map[status];
+function importStatusChip(d){
+  if(d.delivered) return `<span class="status-chip chip-delivered">Arrived</span>`;
+  const cls = { ordered:"chip-confirmed", at_reshipper:"chip-outfordelivery", in_transit:"chip-shipped" }[d.status] || "chip-confirmed";
+  const label = (IMPORT_STATUSES.find(s=>s[0]===d.status)||IMPORT_STATUSES[0])[1];
   return `<span class="status-chip ${cls}">${label}</span>`;
 }
 
-// The five-stage lifecycle strip shown per product. "Paid" and "Delivery
-// Due" are deliberately independent of each other (payment and delivery
-// run on their own timelines in reality), but for an at-a-glance strip
-// they're shown in this fixed order since that's the usual path.
-function distributorTimelineHTML(d){
-  const status = distributorItemPaymentStatus(d);
-  const qty = distributorItemQty(d);
-  const deliveredQty = d.quantityDelivered||0;
-  const partiallyDelivered = !d.delivered && deliveredQty>0;
-  const stages = [
-    { label: "Ordered", state: "done" },
-    { label: "Payment Due", state: status==="unpaid" ? "current" : "done" },
-    { label: "Paid", state: status==="paid" ? "done" : status==="partial" ? "current" : "pending" },
-    { label: "Delivery Due", state: d.delivered ? "done" : (partiallyDelivered || status==="paid") ? "current" : "pending" },
-    { label: partiallyDelivered ? `Delivered (${deliveredQty}/${qty})` : "Delivered", state: d.delivered ? "done" : "pending" }
-  ];
-  return `
-    <div style="display:flex;align-items:center;gap:3px;">
-      ${stages.map((s,i)=>`
-        <span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;white-space:nowrap;
-          background:${s.state==="done"?"var(--green-bg)":s.state==="current"?"var(--gold-bg)":"var(--card-2)"};
-          color:${s.state==="done"?"var(--green)":s.state==="current"?"var(--gold)":"var(--text-mute)"};">${s.label}</span>
-        ${i<stages.length-1 ? `<span style="color:var(--border);font-size:10px;">&rarr;</span>` : ""}
-      `).join("")}
-    </div>
-  `;
-}
-
-// Used by the main dashboard, so the distributor relationship doesn't live
-// in total isolation from the rest of the business's numbers.
-function distributorOutstandingOwed(){
-  return (state.distributorItems||[]).filter(d=>!d.delivered).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-}
-// Each payment has its own real date (from the payment log), so this
-// slots correctly into whatever period the dashboard is currently
-// showing — paying a distributor invoice counts as money out that day,
-// the same way any other purchase does.
-function distributorPaymentsInPeriod(inPeriodFn){
-  let total = 0;
-  (state.distributorItems||[]).forEach(d=>{
-    if(Array.isArray(d.paymentLog) && d.paymentLog.length){
-      d.paymentLog.forEach(p=>{ if(inPeriodFn(p.date)) total += (p.amount||0); });
-    } else if((d.amountPaid||0)>0 && inPeriodFn(d.dateAdded)){
-      // Back-compat: an item saved before the payment log existed is
-      // counted once, dated to when it was added, so it isn't silently
-      // dropped from historical spend just for predating the log.
-      total += d.amountPaid;
-    }
+function sortedImports(){
+  let items = (state.importItems||[]).slice();
+  if(importsUI.filter==="open") items = items.filter(d=>!d.delivered);
+  else if(importsUI.filter==="arrived") items = items.filter(d=>d.delivered);
+  else if(importsUI.filter==="overdue") items = items.filter(importIsOverdue);
+  if(importsUI.search){
+    const q = importsUI.search.toLowerCase();
+    items = items.filter(d=>
+      (d.name||"").toLowerCase().includes(q) || (d.store||"").toLowerCase().includes(q) ||
+      (d.reshipperName||"").toLowerCase().includes(q) || (d.orderReference||"").toLowerCase().includes(q) ||
+      (d.trackingNumber||"").toLowerCase().includes(q)
+    );
+  }
+  const dateOrInfinity = v => v ? new Date(v+"T00:00:00").getTime() : Infinity;
+  items.sort((a,b)=>{
+    if(!!a.delivered !== !!b.delivered) return a.delivered ? 1 : -1;
+    if(!a.delivered) return dateOrInfinity(a.expectedArrival)-dateOrInfinity(b.expectedArrival);
+    return new Date(b.deliveredDate||0) - new Date(a.deliveredDate||0);
   });
-  return total;
+  return items;
 }
 
-// "Owed now" and "committed but not due yet" are kept as two completely
-// separate sums, each from its own set of orders — never added together
-// into one figure, and never implying one shared due date. Which bucket a
-// given order falls into depends only on that order's own payment due
-// date; an order with no due date at all is treated as owed now, since
-// there's nothing to wait on.
-function distributorItemIsOwedNow(d){
-  if(distributorItemPaymentStatus(d)==="paid") return false;
-  if(!d.paymentDueDate) return true;
-  const today = new Date(); today.setHours(0,0,0,0);
-  return new Date(d.paymentDueDate+"T00:00:00") <= today;
-}
-function distributorItemIsCommittedFuture(d){
-  if(distributorItemPaymentStatus(d)==="paid" || !d.paymentDueDate) return false;
-  const today = new Date(); today.setHours(0,0,0,0);
-  return new Date(d.paymentDueDate+"T00:00:00") > today;
-}
-
-function distributorHTML(){
-  const all = state.distributorItems||[];
+function importsHTML(){
+  const all = state.importItems||[];
   const open = all.filter(d=>!d.delivered);
-  const unpaid = open.filter(d=>distributorItemPaymentStatus(d)!=="paid");
-  const owedNowTotal = unpaid.filter(distributorItemIsOwedNow).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-  const committedFutureTotal = unpaid.filter(distributorItemIsCommittedFuture).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-  // Credit owed back to Brodie can exist on a delivered item too (the cut
-  // can happen after it's already arrived), so this scans everything, not
-  // just open orders.
-  const creditOwedTotal = all.reduce((s,d)=>s+distributorItemOverpaidAmount(d),0);
-  const expectedProfit = open.reduce((s,d)=>s+distributorItemExpectedProfit(d),0);
-  const overdueCount = open.filter(d=>distributorItemIsOverduePayment(d) || distributorItemIsOverdueDelivery(d)).length;
-
-  // Forward-looking — when (not whether overdue) each still-unpaid order's
-  // payment falls due. Purely a calendar bucket, independent of the
-  // owed-now/committed split above.
-  const now = new Date();
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const nextMonthStart = new Date(now.getFullYear(), now.getMonth()+1, 1);
-  const nextMonthEnd = new Date(now.getFullYear(), now.getMonth()+2, 0);
-  const dueDated = unpaid.filter(d=>d.paymentDueDate);
-  const dueThisMonth = dueDated.filter(d=>new Date(d.paymentDueDate+"T00:00:00") < nextMonthStart).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-  const dueNextMonth = dueDated.filter(d=>{ const dt=new Date(d.paymentDueDate+"T00:00:00"); return dt>=nextMonthStart && dt<=nextMonthEnd; }).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-  const dueLater = dueDated.filter(d=>new Date(d.paymentDueDate+"T00:00:00") > nextMonthEnd).reduce((s,d)=>s+distributorItemAmountOwed(d),0);
-
+  const totalFees = all.reduce((s,d)=>s+importFeesTotal(d),0);
+  const profitItems = open.map(importExpectedProfit).filter(v=>v!=null);
+  const expectedProfit = profitItems.reduce((s,v)=>s+v,0);
   return `
     <div class="toolbar-row">
-      <button class="btn-primary" id="addDistributorBtn">${ICONS.plus} Add Product</button>
-      <div class="search-bar" style="max-width:240px;">
+      <button class="btn-primary" id="addImportBtn">${ICONS.plus} Add Import</button>
+      <div class="search-bar">
         ${ICONS.search}
-        <input type="text" id="distributorSearchInput" placeholder="Search products" value="${escapeAttr(distributorUI.search)}">
+        <input type="text" id="importSearchInput" placeholder="Search imports" value="${escapeAttr(importsUI.search)}">
       </div>
-      <input type="text" id="distributorNameInput" placeholder="Distributor/shop name (optional)"
-        value="${escapeAttr(state.distributorName)}"
-        style="width:auto;max-width:200px;padding:9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
-      <select id="distributorSortSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
-        <option value="deliveryDue" ${distributorUI.sort==="deliveryDue"?"selected":""}>Sort: Delivery due</option>
-        <option value="paymentDue" ${distributorUI.sort==="paymentDue"?"selected":""}>Sort: Payment due</option>
-        <option value="recent" ${distributorUI.sort==="recent"?"selected":""}>Sort: Recently added</option>
+      <select id="importFilterSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);">
+        <option value="open" ${importsUI.filter==="open"?"selected":""}>Open</option>
+        <option value="overdue" ${importsUI.filter==="overdue"?"selected":""}>Overdue</option>
+        <option value="arrived" ${importsUI.filter==="arrived"?"selected":""}>Arrived</option>
+        <option value="all" ${importsUI.filter==="all"?"selected":""}>All</option>
       </select>
-      <select id="distributorFilterSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
-        <option value="open" ${distributorUI.filter==="open"?"selected":""}>Open</option>
-        <option value="overdue" ${distributorUI.filter==="overdue"?"selected":""}>Overdue</option>
-        <option value="delivered" ${distributorUI.filter==="delivered"?"selected":""}>Delivered</option>
-        <option value="all" ${distributorUI.filter==="all"?"selected":""}>All</option>
-      </select>
-      <div class="segmented" style="margin:0;">
-        <button type="button" class="${distributorUI.view==="list"?"active":""}" data-distributor-view="list">List</button>
-        <button type="button" class="${distributorUI.view==="calendar"?"active":""}" data-distributor-view="calendar">Calendar</button>
-      </div>
-      <button class="btn-small" id="exportDistributorCsvBtn" style="margin-left:auto;">${ICONS.download} Export CSV</button>
+      <button class="btn-small" id="exportImportCsvBtn" style="margin-left:auto;">${ICONS.download} Export CSV</button>
     </div>
-
-    <div class="stat-grid" style="margin-bottom:14px;">
-      ${statCard("warning","Owed Now", fmtMoney(owedNowTotal), "var(--red)", "var(--red-bg)", "Due today or overdue — across every open order that owes this, each with its own due date")}
-      ${statCard("clock","Committed — Not Due Yet", fmtMoney(committedFutureTotal), "var(--blue)", "var(--blue-bg)", "Owed in total, but not due yet — each order on its own future date, not one combined date")}
-      ${creditOwedTotal>0 ? statCard("cash","Credit Owed To You", fmtMoney(creditOwedTotal), "var(--gold)", "var(--gold-bg)", "Paid more than currently owed — usually an allocation cut after payment") : ""}
-      ${statCard("trend","Expected Profit at RRP", fmtMoney(expectedProfit), "var(--green)", "var(--green-bg)")}
-      ${statCard("box","Awaiting Delivery", open.length, "var(--blue)", "var(--blue-bg)")}
-      ${overdueCount>0 ? statCard("warning","Overdue (Payment or Delivery)", overdueCount, "var(--red)", "var(--red-bg)") : ""}
+    <div class="stat-grid compact-stats">
+      ${statCard("globe","Open Imports", ""+open.length, "var(--violet)","var(--violet-bg)")}
+      ${statCard("cash","On the way (landed cost)", fmtMoney(importsOutstandingValue()), "var(--gold)","var(--gold-bg)")}
+      ${statCard("percent","Import & reshipper fees (all)", fmtMoney(totalFees), "var(--red)","var(--red-bg)")}
+      ${statCard("trend","Expected profit (open)", profitItems.length ? fmtMoney(expectedProfit) : "—", "var(--green)","var(--green-bg)")}
     </div>
-
-    <div class="card" style="padding:14px 16px;margin-bottom:18px;">
-      <div style="font-size:11.5px;font-weight:700;color:var(--text-mute);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:10px;">When unpaid balances fall due</div>
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:16px;">
-        <div><div class="dim" style="font-size:12px;">This month</div><div style="font-size:16px;font-weight:700;margin-top:2px;">${fmtMoney(dueThisMonth)}</div></div>
-        <div><div class="dim" style="font-size:12px;">Next month</div><div style="font-size:16px;font-weight:700;margin-top:2px;">${fmtMoney(dueNextMonth)}</div></div>
-        <div><div class="dim" style="font-size:12px;">Later / no date yet</div><div style="font-size:16px;font-weight:700;margin-top:2px;">${fmtMoney(dueLater + unpaid.filter(d=>!d.paymentDueDate).reduce((s,d)=>s+distributorItemAmountOwed(d),0))}</div></div>
-      </div>
-    </div>
-
-    <div id="distributorResultsContainer">${distributorResultsHTML()}</div>
-    <div style="height:24px;"></div>
+    <div id="importResultsContainer" style="margin-top:16px;">${importResultsHTML()}</div>
   `;
 }
 
-function distributorResultsHTML(){
-  if(distributorUI.view==="calendar"){
-    return distributorCalendarHTML();
-  }
-  const items = sortedDistributorItems();
+function importResultsHTML(){
+  const items = sortedImports();
   if(items.length===0){
     return `
-      <div class="empty-state">
-        ${ICONS.empty}
-        <div class="t">No distributor orders yet</div>
-        <div class="d">Track products ordered through a distributor partner — cost per unit, RRP, payment status, and delivery, each with its own due date since they rarely arrive together.</div>
-      </div>
-    `;
+      <div class="empty-state card">
+        ${ICONS.globe}
+        <div class="t">No imports yet</div>
+        <div class="d">Log anything you order from abroad — pick whether it ships direct or through a reshipper, add the import duty, VAT and reshipper fees, and it lands in Stock at its true landed cost.</div>
+      </div>`;
   }
   return `
-    <div class="card table-wrap" style="margin-top:14px;">
+    <div class="card table-wrap" style="padding:6px 0 0;">
       <table class="data-table">
-        <thead><tr><th>Product</th><th>Qty</th><th>Cost/unit</th><th>Total Cost</th><th>RRP</th><th>Profit @ RRP</th><th>Payment</th><th>Delivery</th><th></th></tr></thead>
-        <tbody>
-          ${items.map(d=>distributorRowHTML(d)).join("")}
-        </tbody>
+        <thead><tr>
+          <th>Product</th><th>Qty</th><th>Route</th><th>Item cost</th><th>Fees</th><th>Landed</th><th>Status</th><th></th>
+        </tr></thead>
+        <tbody>${items.map(importRowHTML).join("")}</tbody>
       </table>
-    </div>
-  `;
+    </div>`;
 }
 
-// Calendar view — each distributor product can have its own payment-due
-// and delivery-due date, landing on completely different days, so this
-// lays the current month out as a grid and drops a small chip on every
-// day that has a payment or delivery due, rather than the flat
-// entry-order list. Clicking a chip opens that product for editing.
-function distributorCalendarHTML(){
-  let items = (state.distributorItems||[]).slice();
-  if(distributorUI.filter==="open") items = items.filter(d=>!d.delivered);
-  else if(distributorUI.filter==="delivered") items = items.filter(d=>d.delivered);
-  if(distributorUI.search){
-    const q = distributorUI.search.toLowerCase();
-    items = items.filter(d=>(d.name||"").toLowerCase().includes(q) || (d.category||"").toLowerCase().includes(q) || (d.orderReference||"").toLowerCase().includes(q));
-  }
-
-  const [y, m] = distributorUI.calendarMonth.split("-").map(Number); // m is 1-12
-  const monthDate = new Date(y, m-1, 1);
-  const monthLabel = monthDate.toLocaleDateString(undefined, { month:"long", year:"numeric" });
-  const firstDow = (monthDate.getDay()+6)%7; // Monday=0
-  const daysInMonth = new Date(y, m, 0).getDate();
-  const todayStr = todayISO();
-
-  const eventsByDate = {};
-  items.forEach(d=>{
-    if(distributorItemPaymentStatus(d)!=="paid" && d.paymentDueDate){
-      (eventsByDate[d.paymentDueDate] = eventsByDate[d.paymentDueDate]||[]).push({type:"payment", d});
-    }
-    if(!d.delivered && d.deliveryDueDate){
-      (eventsByDate[d.deliveryDueDate] = eventsByDate[d.deliveryDueDate]||[]).push({type:"delivery", d});
-    }
-  });
-
-  const dayCell = (day)=>{
-    const dateStr = `${y}-${String(m).padStart(2,"0")}-${String(day).padStart(2,"0")}`;
-    const evs = eventsByDate[dateStr]||[];
-    const isToday = dateStr===todayStr;
-    return `
-      <div style="background:var(--card);min-height:84px;padding:6px;${isToday?"box-shadow:inset 0 0 0 2px var(--violet);":""}">
-        <div style="font-size:11px;font-weight:700;color:${isToday?"var(--violet)":"var(--text-mute)"};margin-bottom:4px;">${day}</div>
-        ${evs.slice(0,3).map(ev=>`
-          <div data-cal-edit="${ev.d.id}" title="${escapeAttr(ev.d.name)} — ${ev.type==='payment'?'payment due':'delivery due'}"
-            style="cursor:pointer;font-size:10.5px;font-weight:600;padding:2px 5px;border-radius:4px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:${ev.type==='payment'?'var(--gold-bg)':'var(--blue-bg)'};color:${ev.type==='payment'?'var(--gold)':'var(--blue)'};">
-            ${escapeHTML(ev.d.name)}
-          </div>
-        `).join("")}
-        ${evs.length>3 ? `<div style="font-size:10px;color:var(--text-mute);">+${evs.length-3} more</div>` : ""}
-      </div>
-    `;
-  };
-
-  let cells = "";
-  for(let i=0;i<firstDow;i++) cells += `<div style="background:var(--card-2);min-height:84px;"></div>`;
-  for(let day=1; day<=daysInMonth; day++) cells += dayCell(day);
-  const trailing = (7 - ((firstDow+daysInMonth)%7)) % 7;
-  for(let i=0;i<trailing;i++) cells += `<div style="background:var(--card-2);min-height:84px;"></div>`;
-
-  return `
-    <div class="card" style="padding:16px;margin-top:14px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
-        <button class="icon-btn" data-cal-nav="-1">${ICONS.chev}</button>
-        <div style="font-weight:700;font-size:15px;">${monthLabel}</div>
-        <button class="icon-btn" data-cal-nav="1" style="transform:scaleX(-1);">${ICONS.chev}</button>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden;font-size:11px;">
-        ${["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(d=>`<div style="background:var(--card-2);padding:6px;text-align:center;font-weight:700;color:var(--text-mute);">${d}</div>`).join("")}
-        ${cells}
-      </div>
-      <div style="display:flex;gap:16px;margin-top:12px;font-size:11.5px;color:var(--text-mute);">
-        <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--gold);margin-right:5px;"></span>Payment due</span>
-        <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--blue);margin-right:5px;"></span>Delivery due</span>
-      </div>
-    </div>
-  `;
-}
-
-function renderDistributorResults(){
-  const c = document.getElementById("distributorResultsContainer");
-  if(!c) return;
-  c.innerHTML = distributorResultsHTML();
-  attachDistributorResultEvents();
-}
-
-function distributorRowHTML(d){
-  const qty = distributorItemQty(d);
-  const isCut = d.quantityAllocated!=null && d.quantityAllocated !== d.quantityOrdered;
-  const paymentOverdue = distributorItemIsOverduePayment(d);
-  const deliveryOverdue = distributorItemIsOverdueDelivery(d);
-  const status = distributorItemPaymentStatus(d);
-  const deliveredQty = d.quantityDelivered||0;
-  const remainingQty = Math.max(0, qty - deliveredQty);
-  const overpaid = distributorItemOverpaidAmount(d);
+function importRowHTML(d){
+  const qty = importQty(d);
+  const fees = importFeesTotal(d);
+  const breakdown = importFeeBreakdown(d).map(f=>`${f.label}: ${fmtMoney(f.amount)}`).join("\n");
+  const overdue = importIsOverdue(d);
+  const remaining = importRemainingQty(d);
+  const profit = importExpectedProfit(d);
+  const ps = d.presale;
   return `
     <tr>
       <td>
         <div style="font-weight:600;">${escapeHTML(d.name)}</div>
-        <div class="dim" style="font-size:12px;">${escapeHTML(d.category||"Other")}${d.orderReference ? " · "+escapeHTML(d.orderReference) : ""}</div>
-        <div style="margin-top:6px;">${distributorTimelineHTML(d)}</div>
+        <div class="dim" style="font-size:12px;">${escapeHTML(d.category||"Other")}${d.store ? " · "+escapeHTML(d.store) : ""}${d.country ? " ("+escapeHTML(d.country)+")" : ""}${d.orderReference ? " · "+escapeHTML(d.orderReference) : ""}</div>
+        ${d.trackingNumber ? `<div class="dim" style="font-size:11px;margin-top:2px;">Tracking: ${escapeHTML(d.trackingNumber)}</div>` : ""}
+        ${ps ? `<div style="margin-top:5px;"><span class="status-chip" style="background:var(--green-bg);color:var(--green);">Presold · ${ps.remaining!=null?ps.remaining:ps.quantity} × ${fmtMoney(ps.pricePerUnit)}</span></div>` : ""}
       </td>
-      <td class="mono dim">
-        ${isCut ? `${d.quantityOrdered} &rarr; <span style="color:var(--gold);font-weight:600;">${d.quantityAllocated}</span>` : qty}
-        ${isCut ? `<div style="font-size:11px;color:var(--gold);">Allocation cut</div>` : ""}
-      </td>
-      <td class="mono dim">${fmtMoney(d.costPerUnit)}</td>
-      <td class="mono" style="font-weight:600;">${fmtMoney(distributorItemTotalCost(d))}</td>
-      <td class="mono dim">${fmtMoney(d.rrp)}</td>
-      <td class="mono" style="color:var(--green);">${fmtMoney(distributorItemExpectedProfit(d))}</td>
+      <td class="mono dim">${qty}${(d.quantityReceived||0)>0 && !d.delivered ? `<div style="font-size:11px;color:var(--blue);">${d.quantityReceived} in stock</div>` : ""}</td>
       <td>
-        ${distributorPaymentChip(d)}
-        ${d.paymentDueDate ? `<div style="font-size:11px;${paymentOverdue?'color:var(--red);font-weight:600;':'color:var(--text-mute);'}margin-top:4px;">${paymentOverdue?"Payment overdue — was due ":"Payment due "}${formatDate(d.paymentDueDate)}</div>` : ""}
-        ${overpaid>0 ? `<div style="font-size:11px;color:var(--gold);margin-top:3px;">${fmtMoney(overpaid)} credit owed to you</div>` : ""}
-        ${status!=="paid" ? `<button class="btn-small" data-quick-payment="${d.id}" style="margin-top:5px;">${ICONS.cash} Add Payment</button>` : ""}
+        ${d.usesReshipper
+          ? `<span class="status-chip" style="background:var(--violet-bg);color:var(--violet);">Reshipper</span><div class="dim" style="font-size:12px;margin-top:3px;">${escapeHTML(d.reshipperName||"—")}</div>`
+          : `<span class="dim" style="font-size:12.5px;">Direct</span>`}
       </td>
+      <td class="mono dim">${fmtMoney(d.costPerUnit||0)}<div style="font-size:11px;">${fmtMoney(importItemsCost(d))} total</div></td>
+      <td class="mono" ${breakdown ? `title="${escapeAttr(breakdown)}"` : ""}>${fmtMoney(fees)}</td>
+      <td class="mono" style="font-weight:600;">${fmtMoney(importLandedTotal(d))}<div class="dim" style="font-size:11px;font-weight:500;">${fmtMoney(importLandedPerUnit(d))} / unit</div>${profit!=null ? `<div style="font-size:11px;color:${profit>=0?"var(--green)":"var(--red)"};">${fmtMoney(profit)} exp. profit</div>` : ""}</td>
       <td>
-        ${d.delivered ? `<span class="status-chip chip-delivered">Delivered</span><div style="font-size:11px;color:var(--text-mute);margin-top:4px;">${formatDate(d.deliveredDate)}</div>` : `
-          ${d.deliveryDueDate ? `<div style="font-size:12px;${deliveryOverdue?'color:var(--red);font-weight:600;':''}">${deliveryOverdue?"Delivery overdue — was due ":"Delivery due "}${formatDate(d.deliveryDueDate)}</div>` : `<div class="dim" style="font-size:12px;">No date set</div>`}
-          ${deliveredQty>0 ? `<div style="font-size:11px;color:var(--blue);margin-top:2px;">${deliveredQty} of ${qty} already in stock</div>` : ""}
-          <div style="display:flex;gap:4px;align-items:center;margin-top:4px;">
-            <input type="number" min="1" max="${remainingQty}" value="${remainingQty}" data-delivered-qty-input="${d.id}" style="width:50px;padding:5px 6px;border:1px solid var(--border);background:var(--card-2);border-radius:var(--radius-sm);color:var(--text);font-size:12px;">
-            <button class="btn-small" data-mark-distributor-delivered="${d.id}">${ICONS.check} Mark Delivered</button>
+        ${importStatusChip(d)}
+        ${d.delivered
+          ? `<div style="font-size:11px;color:var(--text-mute);margin-top:4px;">${d.deliveredDate ? formatDate(d.deliveredDate) : ""}</div>`
+          : `
+          ${d.expectedArrival ? `<div style="font-size:11.5px;margin-top:4px;${overdue?"color:var(--red);font-weight:600;":"color:var(--text-mute);"}">${overdue?"Overdue — was due ":"Due "}${formatDate(d.expectedArrival)}</div>` : ""}
+          <select data-import-status="${d.id}" style="width:auto;margin-top:5px;padding:4px 24px 4px 8px;font-size:11.5px;">
+            ${IMPORT_STATUSES.filter(s=>s[0]!=="delivered" && (s[0]!=="at_reshipper" || d.usesReshipper)).map(s=>`<option value="${s[0]}" ${d.status===s[0]?"selected":""}>${s[1]}</option>`).join("")}
+          </select>
+          <div style="display:flex;gap:4px;align-items:center;margin-top:5px;">
+            <input type="number" min="1" max="${remaining}" value="${remaining}" data-import-qty-input="${d.id}" style="width:50px;padding:5px 6px;border:1px solid var(--border);background:var(--card-2);border-radius:6px;color:var(--text);">
+            <button class="btn-small" data-import-receive="${d.id}">${ICONS.check} Mark Arrived</button>
           </div>
-        `}
+          <div style="margin-top:5px;">
+            <button class="btn-small" data-import-presold="${d.id}">${ps ? "Edit Presold" : "Mark as Presold"}</button>
+            ${ps ? `<button class="btn-small" data-import-unpresold="${d.id}">Remove</button>` : ""}
+          </div>`}
       </td>
       <td style="text-align:right;white-space:nowrap;">
-        <button class="icon-btn" data-duplicate-distributor="${d.id}" title="Duplicate">${ICONS.layers}</button>
-        <button class="icon-btn" data-edit-distributor="${d.id}" title="Edit">${ICONS.pencil}</button>
-        <button class="icon-btn" data-delete-distributor="${d.id}" title="Delete" style="color:var(--red);">${ICONS.trash}</button>
+        <button class="icon-btn" data-import-duplicate="${d.id}" title="Duplicate">${ICONS.layers}</button>
+        <button class="icon-btn" data-import-edit="${d.id}" title="Edit">${ICONS.pencil}</button>
+        <button class="icon-btn" data-import-delete="${d.id}" title="Delete" style="color:var(--red);">${ICONS.trash}</button>
       </td>
-    </tr>
-  `;
+    </tr>`;
 }
 
-function attachDistributorEvents(){
-  const byId = id => document.getElementById(id);
-  byId("addDistributorBtn").addEventListener("click", ()=>openDistributorModal(null));
-  byId("distributorNameInput").addEventListener("change", e=>{ state.distributorName = e.target.value.trim(); saveState(); });
-  byId("distributorSortSelect").addEventListener("change", e=>{ distributorUI.sort = e.target.value; renderDistributorResults(); });
-  byId("distributorFilterSelect").addEventListener("change", e=>{ distributorUI.filter = e.target.value; renderDistributorResults(); });
-  byId("distributorSearchInput").addEventListener("input", e=>{ distributorUI.search = e.target.value; renderDistributorResults(); });
-  document.querySelectorAll("[data-distributor-view]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      distributorUI.view = btn.dataset.distributorView;
-      renderView(); // toolbar's List/Calendar active state lives outside the results container, so this needs the full tab re-render
-    });
-  });
-  byId("exportDistributorCsvBtn").addEventListener("click", ()=>{
-    const items = sortedDistributorItems();
-    downloadCSV(`distributor-orders-${todayISO()}.csv`,
-      ["Product","Category","Qty Ordered","Qty Allocated","Qty Delivered","Cost/Unit","Total Cost","RRP","Expected Profit","Payment Status","Amount Paid","Amount Owed","Payment Due","Delivery Due","Delivered","Order Reference"],
-      items.map(d=>[d.name, d.category||"", d.quantityOrdered, d.quantityAllocated!=null?d.quantityAllocated:d.quantityOrdered, d.quantityDelivered||0, d.costPerUnit, distributorItemTotalCost(d), d.rrp, distributorItemExpectedProfit(d), distributorItemPaymentStatus(d), distributorItemAmountPaid(d), distributorItemAmountOwed(d), d.paymentDueDate||"", d.deliveryDueDate||"", d.delivered?"Yes":"No", d.orderReference||""])
+function renderImportResults(){
+  const c = document.getElementById("importResultsContainer");
+  if(!c) return;
+  c.innerHTML = importResultsHTML();
+  attachImportResultEvents();
+}
+
+function attachImportsEvents(){
+  const byId = id=>document.getElementById(id);
+  byId("addImportBtn").addEventListener("click", ()=>openImportModal(null));
+  byId("importSearchInput").addEventListener("input", e=>{ importsUI.search = e.target.value; renderImportResults(); });
+  byId("importFilterSelect").addEventListener("change", e=>{ importsUI.filter = e.target.value; renderImportResults(); });
+  byId("exportImportCsvBtn").addEventListener("click", ()=>{
+    const items = sortedImports();
+    downloadCSV(`imports-${todayISO()}.csv`,
+      ["Product","Category","Store","Country","Order ref","Order date","Expected arrival","Tracking","Route","Reshipper","Quantity","Item cost each","Item cost total"]
+        .concat(IMPORT_FEE_FIELDS.map(f=>f[1])).concat(["Total fees","Landed total","Landed per unit","Status","Arrived date"]),
+      items.map(d=>[d.name, d.category||"", d.store||"", d.country||"", d.orderReference||"", d.orderDate||"", d.expectedArrival||"", d.trackingNumber||"",
+        d.usesReshipper?"Reshipper":"Direct", d.usesReshipper?(d.reshipperName||""):"", importQty(d), d.costPerUnit||0, importItemsCost(d)]
+        .concat(IMPORT_FEE_FIELDS.map(([key,,resOnly])=>(!resOnly||d.usesReshipper) ? (parseFloat(d[key])||0) : 0))
+        .concat([importFeesTotal(d), importLandedTotal(d), importLandedPerUnit(d).toFixed(2), d.delivered?"Arrived":((IMPORT_STATUSES.find(s=>s[0]===d.status)||IMPORT_STATUSES[0])[1]), d.deliveredDate||""]))
     );
   });
-  attachDistributorResultEvents();
+  attachImportResultEvents();
 }
 
-// Bindings for whatever is currently inside #distributorResultsContainer
-// (the table rows, or the calendar's nav buttons and day chips) — split out
-// from attachDistributorEvents so a search/sort/filter/view change can
-// re-render just that container and re-bind without touching the toolbar.
-function attachDistributorResultEvents(){
-  document.querySelectorAll("[data-edit-distributor]").forEach(btn=>{
-    btn.addEventListener("click", ()=>openDistributorModal(btn.dataset.editDistributor));
-  });
-  document.querySelectorAll("[data-delete-distributor]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      const d = state.distributorItems.find(x=>x.id===btn.dataset.deleteDistributor);
-      if(!d) return;
-      if(!confirm(`Delete "${d.name}" from Distributor Orders? This can't be undone.`)) return;
-      state.distributorItems = state.distributorItems.filter(x=>x.id!==d.id);
-      saveState();
-      showToast("Deleted");
-      renderView();
-    });
-  });
-  document.querySelectorAll("[data-mark-distributor-delivered]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      const d = state.distributorItems.find(x=>x.id===btn.dataset.markDistributorDelivered);
-      if(!d || d.delivered) return;
-      const totalQty = distributorItemQty(d);
-      const already = d.quantityDelivered||0;
-      const remaining = Math.max(0, totalQty - already);
-      const qtyInput = document.querySelector(`[data-delivered-qty-input="${d.id}"]`);
-      let qtyNow = qtyInput ? parseInt(qtyInput.value,10) : remaining;
-      if(isNaN(qtyNow) || qtyNow<1) qtyNow = remaining;
-      qtyNow = Math.min(qtyNow, remaining);
-      if(qtyNow<=0) return;
-      // Reuses the exact same stock-creation/consolidation logic the
-      // regular Orders flow uses for an arriving line item — same
-      // weighted-average handling if this product already exists in
-      // Stock, same placeholder shape otherwise, so distributor
-      // deliveries behave identically to any other restock once they
-      // land, rather than needing their own separate stock-creation path.
-      // Only the quantity actually arriving now goes to Stock — the rest
-      // stays open and tracked, exactly like a split-delivery order.
-      const stockItem = addOrderLineToStock(
-        { retailer: state.distributorName || "Distributor", orderDate: d.dateAdded, fromEmail: null },
-        { name: d.name, quantity: qtyNow, price: d.costPerUnit }
-      );
-      d.quantityDelivered = already + qtyNow;
-      d.stockItemId = stockItem.id;
-      const fullyDelivered = d.quantityDelivered >= totalQty;
-      if(fullyDelivered){ d.delivered = true; d.deliveredDate = todayISO(); }
-      saveState();
-      showToast(fullyDelivered ? `${d.name} marked delivered and added to Stock` : `${qtyNow} of ${d.name} added to Stock — ${totalQty-d.quantityDelivered} still to come`);
-      renderView();
-    });
-  });
-  document.querySelectorAll("[data-duplicate-distributor]").forEach(btn=>{
-    btn.addEventListener("click", ()=>openDistributorModal(null, btn.dataset.duplicateDistributor));
-  });
-  document.querySelectorAll("[data-quick-payment]").forEach(btn=>{
-    btn.addEventListener("click", ()=>openQuickPaymentModal(btn.dataset.quickPayment));
-  });
-  // Calendar-only bindings — harmless no-ops when the list view is showing,
-  // since these selectors simply won't match anything in that case.
-  document.querySelectorAll("[data-cal-nav]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      const [y,m] = distributorUI.calendarMonth.split("-").map(Number);
-      const d = new Date(y, m-1+parseInt(btn.dataset.calNav,10), 1);
-      distributorUI.calendarMonth = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
-      renderDistributorResults();
-    });
-  });
-  document.querySelectorAll("[data-cal-edit]").forEach(chip=>{
-    chip.addEventListener("click", ()=>openDistributorModal(chip.dataset.calEdit));
-  });
-}
-
-// Records one real-money payment to the distributor as a tax/accounting
-// record, the same way a manual stock purchase already does — one record
-// per actual payment, not one lump record for the whole order, so the
-// paper trail matches what actually happened and when.
-function saveDistributorPaymentTaxRecord(productName, orderReference, amount, dateISO){
-  if(!window.taxRecordsAPI) return Promise.resolve(null);
-  return window.taxRecordsAPI.saveManualEntry({
-    category: "Manual Entries",
-    dateISO,
-    title: `Distributor Payment - ${state.distributorName || "Distributor"} - ${productName}`,
-    lines: [
-      `Payment to distributor`,
-      `Product: ${productName}`,
-      `Distributor: ${state.distributorName || "—"}`,
-      `Date: ${dateISO}`,
-      `Amount: ${fmtMoney(amount)}`,
-      `Order reference: ${orderReference || "—"}`,
-      `Entered in Restock: ${new Date().toISOString()}`
-    ]
-  }).then(res=> (res && res.ok) ? res.path : null).catch(()=>null);
-}
-
-// Removing a logged payment also removes the tax record that payment
-// created, so the paper trail doesn't keep a record of a payment that
-// was entered by mistake. Only ever touches the specific file that
-// payment's own record was saved to.
-function deleteDistributorPaymentTaxRecord(filePath){
-  if(!filePath || !window.taxRecordsAPI || !window.taxRecordsAPI.deleteManualEntry) return;
-  window.taxRecordsAPI.deleteManualEntry(filePath).catch(()=>{});
-}
-
-// A lightweight standalone modal for logging a payment against an existing
-// product without opening the full edit form — the quick action requested
-// alongside the payment history log.
-let quickPaymentState = null;
-function openQuickPaymentModal(itemId){
-  const d = state.distributorItems.find(x=>x.id===itemId);
-  if(!d) return;
-  quickPaymentState = { itemId, amount: "", date: todayISO() };
-  renderQuickPaymentModal();
-}
-function renderQuickPaymentModal(){
-  const d = state.distributorItems.find(x=>x.id===quickPaymentState.itemId);
-  if(!d){ document.getElementById("modalRoot").innerHTML=""; return; }
-  const owed = distributorItemAmountOwed(d);
-  const root = document.getElementById("modalRoot");
-  root.innerHTML = `
-    <div class="modal-backdrop open" id="quickPaymentBackdrop">
-      <div class="modal" style="width:380px;">
-        <div class="modal-header">
-          <h2>Add Payment — ${escapeHTML(d.name)}</h2>
-          <button class="icon-btn" id="closeQuickPayment">${ICONS.close}</button>
-        </div>
-        <div class="modal-body">
-          <div class="dim" style="font-size:12px;margin-bottom:12px;">Currently owed: ${fmtMoney(owed)}</div>
-          <div class="form-grid">
-            <div class="field">
-              <label>Amount (${state.displayCurrency})</label>
-              <input type="number" id="qp-amount" step="0.01" min="0" value="${quickPaymentState.amount}" placeholder="${owed>0?owed.toFixed(2):'0.00'}">
-            </div>
-            <div class="field">
-              <label>Date paid</label>
-              <input type="date" id="qp-date" value="${quickPaymentState.date}">
-            </div>
-          </div>
-          <button class="btn-primary block" id="saveQuickPaymentBtn">Add Payment</button>
-        </div>
-      </div>
-    </div>
-  `;
-  document.getElementById("closeQuickPayment").addEventListener("click", ()=>{ root.innerHTML=""; quickPaymentState=null; });
-  document.getElementById("qp-amount").addEventListener("input", e=>{ quickPaymentState.amount = e.target.value; });
-  document.getElementById("qp-date").addEventListener("change", e=>{ quickPaymentState.date = e.target.value; });
-  document.getElementById("saveQuickPaymentBtn").addEventListener("click", ()=>{
-    const amount = parseFloat(quickPaymentState.amount);
-    if(isNaN(amount) || amount<=0){ showToast("Enter a valid amount", "close"); return; }
-    const date = quickPaymentState.date || todayISO();
-    if(!Array.isArray(d.paymentLog)) d.paymentLog = [];
-    const entry = { id: uid(), date, amount };
-    d.paymentLog.push(entry);
+function attachImportResultEvents(){
+  document.querySelectorAll("[data-import-edit]").forEach(b=>b.addEventListener("click", ()=>openImportModal(b.dataset.importEdit)));
+  document.querySelectorAll("[data-import-duplicate]").forEach(b=>b.addEventListener("click", ()=>openImportModal(null, b.dataset.importDuplicate)));
+  document.querySelectorAll("[data-import-delete]").forEach(b=>b.addEventListener("click", ()=>{
+    const d = state.importItems.find(x=>x.id===b.dataset.importDelete);
+    if(!d) return;
+    if(!confirm(`Delete "${d.name}" from Imports? Anything already received into Stock stays there. This can't be undone.`)) return;
+    state.importItems = state.importItems.filter(x=>x.id!==d.id);
+    saveState(); showToast("Deleted"); renderView();
+  }));
+  document.querySelectorAll("[data-import-status]").forEach(sel=>sel.addEventListener("change", ()=>{
+    const d = state.importItems.find(x=>x.id===sel.dataset.importStatus);
+    if(!d) return;
+    d.status = sel.value; saveState(); renderImportResults();
+  }));
+  document.querySelectorAll("[data-import-presold]").forEach(b=>b.addEventListener("click", ()=>openPresoldModal({importId:b.dataset.importPresold})));
+  document.querySelectorAll("[data-import-unpresold]").forEach(b=>b.addEventListener("click", ()=>{
+    const d = state.importItems.find(x=>x.id===b.dataset.importUnpresold);
+    if(!d) return;
+    delete d.presale; saveState(); showToast("Presold removed"); renderImportResults();
+  }));
+  document.querySelectorAll("[data-import-receive]").forEach(btn=>btn.addEventListener("click", ()=>{
+    const d = state.importItems.find(x=>x.id===btn.dataset.importReceive);
+    if(!d || d.delivered) return;
+    const remaining = importRemainingQty(d);
+    const qtyInput = document.querySelector(`[data-import-qty-input="${d.id}"]`);
+    let qtyNow = qtyInput ? parseInt(qtyInput.value,10) : remaining;
+    if(isNaN(qtyNow) || qtyNow<1) qtyNow = remaining;
+    qtyNow = Math.min(qtyNow, remaining);
+    if(qtyNow<=0) return;
+    // Every import lands as its own Stock purchase, costed at the full
+    // landed price per unit (item + duty + VAT + shipping + reshipper fees).
+    const item = {
+      id: uid(), name: d.name, category: d.category||"Other", quantityPurchased: qtyNow,
+      purchasePricePerUnit: importLandedPerUnit(d), retailer: d.store || "Import",
+      purchaseDate: d.orderDate || todayISO(),
+      notes: `Import${d.usesReshipper ? " via "+(d.reshipperName||"reshipper") : ""}${d.orderReference ? " · "+d.orderReference : ""} — cost includes duty, VAT, shipping and reshipper fees.`,
+      isPreorder: false, expectedArrival: null, isCancelled: false, image: null, purchaseMethod: "online",
+      sales: [], importId: d.id
+    };
+    state.items.unshift(item);
+    d.quantityReceived = (d.quantityReceived||0) + qtyNow;
+    d.stockItemId = item.id;
+    // A presold import turns into a real sale the moment its units arrive.
+    let presoldNote = "";
+    if(d.presale){
+      const left = d.presale.remaining!=null ? d.presale.remaining : d.presale.quantity;
+      const now = Math.min(left, qtyNow);
+      if(now>0){
+        item.presale = {
+          pricePerUnit: d.presale.pricePerUnit, quantity: now, platform: d.presale.platform,
+          fees: (d.presale.fees||0) * now / d.presale.quantity, date: d.presale.date
+        };
+        if(settlePresale(item)) presoldNote = ` — ${now} recorded as sold`;
+        d.presale.remaining = left - now;
+        if(d.presale.remaining<=0) delete d.presale;
+      }
+    }
+    const done = d.quantityReceived >= importQty(d);
+    if(done){ d.delivered = true; d.deliveredDate = todayISO(); d.status = "delivered"; }
     saveState();
-    saveDistributorPaymentTaxRecord(d.name, d.orderReference, amount, date).then(path=>{
-      if(path){ entry.taxRecordPath = path; saveState(); }
-    });
-    showToast(`Payment of ${fmtMoney(amount)} logged`);
-    root.innerHTML = "";
-    quickPaymentState = null;
-    if(ui.tab==="distributor") renderView();
-  });
+    showToast(done ? `${d.name} arrived and added to Stock${presoldNote}` : `${qtyNow} of ${d.name} added to Stock${presoldNote} — ${importRemainingQty(d)} still to come`);
+    renderView();
+  }));
 }
 
-let distributorFormState = null;
-let distributorModalId = null; // "new" or an existing item's id
-
-// itemId: an existing product's id to edit, or null/"new" to add one.
-// duplicateFromId: when adding, pre-fill name/category/cost/RRP/reference
-// from another existing product — everything about THIS being a fresh
-// order (quantity, dates, payment, delivery) starts blank, since it's a
-// new order, not a continuation of the one it was copied from.
-function openDistributorModal(itemId, duplicateFromId){
-  distributorModalId = itemId || "new";
-  const existing = itemId ? state.distributorItems.find(d=>d.id===itemId) : null;
-  const dupeFrom = (!existing && duplicateFromId) ? state.distributorItems.find(d=>d.id===duplicateFromId) : null;
-  distributorFormState = existing ? {
-    name: existing.name,
-    category: CATEGORIES.includes(existing.category) ? existing.category : "Other",
-    customCategory: CATEGORIES.includes(existing.category) ? "" : (existing.category||""),
-    quantityOrdered: existing.quantityOrdered,
-    quantityAllocated: existing.quantityAllocated!=null ? existing.quantityAllocated : existing.quantityOrdered,
-    costPerUnit: existing.costPerUnit, rrp: existing.rrp,
-    // An item saved before the payment log existed only has the old flat
-    // amountPaid number — surfaced here as a single legacy log entry
-    // (dated when the product was added) so it shows up consistently
-    // alongside any real entries, and becomes a real entry once saved.
-    paymentLog: Array.isArray(existing.paymentLog) ? existing.paymentLog.slice() :
-      (existing.amountPaid>0 ? [{id:"legacy", date: existing.dateAdded, amount: existing.amountPaid}] : []),
-    newPaymentAmount: "", newPaymentDate: todayISO(),
-    paymentDueDate: existing.paymentDueDate||"", deliveryDueDate: existing.deliveryDueDate||"",
-    orderReference: existing.orderReference||"", notes: existing.notes||"",
-    quantityDelivered: existing.quantityDelivered||0
-  } : {
-    name: dupeFrom ? dupeFrom.name : "",
-    category: dupeFrom ? (CATEGORIES.includes(dupeFrom.category)?dupeFrom.category:"Other") : CATEGORIES[0],
-    customCategory: dupeFrom && !CATEGORIES.includes(dupeFrom.category) ? (dupeFrom.category||"") : "",
-    quantityOrdered:1, quantityAllocated:1,
-    costPerUnit: dupeFrom ? dupeFrom.costPerUnit : "", rrp: dupeFrom ? dupeFrom.rrp : "",
-    paymentLog: [], newPaymentAmount: "", newPaymentDate: todayISO(),
-    paymentDueDate: "", deliveryDueDate: "",
-    orderReference: dupeFrom ? dupeFrom.orderReference||"" : "", notes:"",
-    quantityDelivered: 0
+function openImportModal(importId, duplicateFromId){
+  importModalId = importId || "new";
+  const existing = importId ? state.importItems.find(d=>d.id===importId) : null;
+  const src = existing || (duplicateFromId ? state.importItems.find(d=>d.id===duplicateFromId) : null);
+  const f = {
+    name: src ? src.name : "",
+    category: src && CATEGORIES.includes(src.category) ? src.category : (src ? "Other" : CATEGORIES[0]),
+    customCategory: src && !CATEGORIES.includes(src.category) ? (src.category||"") : "",
+    store: src ? (src.store||"") : "", country: src ? (src.country||"") : "",
+    orderReference: existing ? (existing.orderReference||"") : "",
+    orderDate: existing ? (existing.orderDate||todayISO()) : todayISO(),
+    expectedArrival: existing ? (existing.expectedArrival||"") : "",
+    trackingNumber: existing ? (existing.trackingNumber||"") : "",
+    quantity: src ? src.quantity : 1,
+    costPerUnit: src ? src.costPerUnit : "",
+    resalePerUnit: src && src.resalePerUnit ? src.resalePerUnit : "",
+    usesReshipper: src ? !!src.usesReshipper : false,
+    reshipperName: src ? (src.reshipperName||"") : "",
+    notes: existing ? (existing.notes||"") : ""
   };
-  renderDistributorModal();
+  IMPORT_FEE_FIELDS.forEach(([key])=>{ f[key] = src && src[key] ? src[key] : ""; });
+  importFormState = f;
+  renderImportModal();
 }
 
-function renderDistributorModal(){
-  const f = distributorFormState;
-  const isNew = distributorModalId==="new";
-  const qty = parseInt(f.quantityAllocated,10) || parseInt(f.quantityOrdered,10) || 0;
-  const totalCost = (parseFloat(f.costPerUnit)||0) * qty;
-  const expectedProfit = ((parseFloat(f.rrp)||0) - (parseFloat(f.costPerUnit)||0)) * qty;
+function importFormAsRecord(f){
+  const rec = {
+    name: f.name.trim(),
+    category: f.category==="Other" && f.customCategory.trim() ? f.customCategory.trim() : f.category,
+    store: f.store.trim(), country: f.country.trim(), orderReference: f.orderReference.trim(),
+    orderDate: f.orderDate || todayISO(), expectedArrival: f.expectedArrival || null,
+    trackingNumber: f.trackingNumber.trim(),
+    quantity: Math.max(1, parseInt(f.quantity,10)||1),
+    costPerUnit: parseFloat(f.costPerUnit)||0,
+    resalePerUnit: parseFloat(f.resalePerUnit)||0,
+    usesReshipper: !!f.usesReshipper, reshipperName: f.usesReshipper ? f.reshipperName.trim() : "",
+    notes: f.notes.trim()
+  };
+  IMPORT_FEE_FIELDS.forEach(([key])=>{ rec[key] = parseFloat(f[key])||0; });
+  return rec;
+}
+
+function importSummaryHTML(f){
+  const rec = importFormAsRecord(f);
+  const profit = importExpectedProfit(rec);
+  return `
+    <div class="kv-row"><span class="k">Items (${rec.quantity} × ${fmtMoney(rec.costPerUnit)})</span><span class="v">${fmtMoney(importItemsCost(rec))}</span></div>
+    <div class="kv-row"><span class="k">Import &amp; reshipper fees</span><span class="v">${fmtMoney(importFeesTotal(rec))}</span></div>
+    <div class="kv-row"><span class="k">Landed total</span><span class="v" style="font-weight:800;">${fmtMoney(importLandedTotal(rec))}</span></div>
+    <div class="kv-row"><span class="k">Landed cost per unit</span><span class="v">${fmtMoney(importLandedPerUnit(rec))}</span></div>
+    ${profit!=null ? `<div class="kv-row"><span class="k">Expected profit</span><span class="v" style="color:${profit>=0?"var(--green)":"var(--red)"};">${fmtMoney(profit)}</span></div>` : ""}`;
+}
+
+function renderImportModal(){
+  const f = importFormState;
+  const isNew = importModalId==="new";
+  const reshippers = Array.from(new Set((state.importItems||[]).map(d=>d.reshipperName).filter(Boolean)));
   const root = document.getElementById("modalRoot");
   root.innerHTML = `
-    <div class="modal-backdrop open" id="distributorModalBackdrop">
-      <div class="modal" style="width:540px;max-height:85vh;overflow-y:auto;">
+    <div class="modal-backdrop open" id="importModalBackdrop">
+      <div class="modal" style="width:560px;max-height:88vh;overflow-y:auto;">
         <div class="modal-header">
-          <h2>${isNew ? "Add Distributor Product" : "Edit Product"}</h2>
-          <button class="icon-btn" id="closeDistributorModal">${ICONS.close}</button>
+          <h2>${isNew ? "Add Import" : "Edit Import"}</h2>
+          <button class="icon-btn" id="closeImportModal">${ICONS.close}</button>
         </div>
         <div class="modal-body">
+          <div class="hint" style="margin:0 0 12px;">Enter every amount in your display currency (convert foreign prices at the rate you actually paid).</div>
           <div class="form-grid">
-            <div class="field" style="grid-column:1/-1;">
-              <label>Product name</label>
-              <input type="text" id="d-name" value="${escapeAttr(f.name)}" placeholder="e.g. Charizard VMAX Booster Box">
-            </div>
-            <div class="field">
-              <label>Category</label>
-              <select id="d-category">
-                ${CATEGORIES.map(c=>`<option value="${c}" ${f.category===c?"selected":""}>${c}</option>`).join("")}
-              </select>
-            </div>
-            ${f.category==="Other" ? `
-            <div class="field">
-              <label>Custom category</label>
-              <input type="text" id="d-customCategory" value="${escapeAttr(f.customCategory)}">
-            </div>` : `<div></div>`}
-            <div class="field" style="grid-column:1/-1;">
-              <label>Order reference (optional)</label>
-              <input type="text" id="d-orderReference" value="${escapeAttr(f.orderReference)}" placeholder="e.g. October batch, Invoice #214">
-            </div>
+            <div class="field" style="grid-column:1/-1;"><label>Product name</label>
+              <input type="text" id="im-name" value="${escapeAttr(f.name)}" placeholder="e.g. Japanese Booster Box"></div>
+            <div class="field"><label>Category</label>
+              <select id="im-category">${CATEGORIES.map(c=>`<option value="${c}" ${f.category===c?"selected":""}>${c}</option>`).join("")}</select></div>
+            ${f.category==="Other" ? `<div class="field"><label>Custom category</label><input type="text" id="im-customCategory" value="${escapeAttr(f.customCategory)}"></div>` : `<div></div>`}
+            <div class="field"><label>Store / seller</label><input type="text" id="im-store" value="${escapeAttr(f.store)}" placeholder="e.g. Amazon JP, Mercari"></div>
+            <div class="field"><label>Country (optional)</label><input type="text" id="im-country" value="${escapeAttr(f.country)}" placeholder="e.g. Japan"></div>
+            <div class="field"><label>Order reference (optional)</label><input type="text" id="im-orderReference" value="${escapeAttr(f.orderReference)}"></div>
+            <div class="field"><label>Tracking number (optional)</label><input type="text" id="im-trackingNumber" value="${escapeAttr(f.trackingNumber)}"></div>
+            <div class="field"><label>Order date</label><input type="date" id="im-orderDate" value="${f.orderDate}"></div>
+            <div class="field"><label>Expected arrival</label><input type="date" id="im-expectedArrival" value="${f.expectedArrival}"></div>
           </div>
 
           <div class="section-title" style="margin-top:4px;">Quantity &amp; Cost</div>
           <div class="form-grid">
-            <div class="field">
-              <label>Quantity ordered</label>
-              <input type="number" id="d-qtyOrdered" value="${f.quantityOrdered}" min="1" step="1">
-            </div>
-            <div class="field">
-              <label>Quantity allocated</label>
-              <input type="number" id="d-qtyAllocated" value="${f.quantityAllocated}" min="0" step="1">
-              <div class="sub">Leave equal to ordered unless the distributor has actually cut your allocation.</div>
-            </div>
-            <div class="field">
-              <label>Cost per unit (${state.displayCurrency})</label>
-              <input type="number" id="d-costPerUnit" value="${f.costPerUnit}" step="0.01" min="0">
-            </div>
-            <div class="field">
-              <label>RRP per unit (${state.displayCurrency})</label>
-              <input type="number" id="d-rrp" value="${f.rrp}" step="0.01" min="0">
-            </div>
-          </div>
-          <div class="card total-card" style="margin-top:4px;">
-            <div class="total-line">
-              <span class="label">Total cost (at allocated qty)</span>
-              <span class="value" id="distributorTotalCostValue">${fmtMoney(totalCost)}</span>
-            </div>
-            <div class="total-line">
-              <span class="label">Expected profit at RRP</span>
-              <span class="value" id="distributorExpectedProfitValue" style="color:var(--green);">${fmtMoney(expectedProfit)}</span>
-            </div>
+            <div class="field"><label>Quantity</label><input type="number" id="im-quantity" value="${f.quantity}" min="1" step="1"></div>
+            <div class="field"><label>Item cost (each)</label><input type="number" id="im-costPerUnit" value="${escapeAttr(f.costPerUnit)}" min="0" step="0.01"></div>
+            <div class="field"><label>Expected resale (each, optional)</label><input type="number" id="im-resalePerUnit" value="${escapeAttr(f.resalePerUnit)}" min="0" step="0.01"></div>
           </div>
 
-          <div class="section-title">Payment</div>
-          ${(()=>{
-            return `
-            <div id="distributorPaymentSummary" style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">${distributorPaymentSummaryInnerHTML(f, totalCost)}</div>
-            ${f.paymentLog.length>0 ? `
-            <div class="card" style="padding:0;margin-bottom:10px;overflow:hidden;">
-              ${f.paymentLog.map((p,i)=>`
-                <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;${i<f.paymentLog.length-1?'border-bottom:1px solid var(--border-soft);':''}">
-                  <span style="font-size:12.5px;">${formatDate(p.date)}</span>
-                  <span class="mono" style="font-size:12.5px;">${fmtMoney(p.amount)}</span>
-                  <button type="button" class="icon-btn" data-remove-payment-log="${i}" title="Remove" style="color:var(--red);width:26px;height:26px;">${ICONS.close}</button>
-                </div>
-              `).join("")}
-            </div>` : `<div class="dim" style="font-size:12px;margin-bottom:10px;">No payments logged yet.</div>`}
-            <div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:14px;">
-              <div class="field" style="margin-bottom:0;flex:1;">
-                <label>Add a payment</label>
-                <input type="number" id="d-newPaymentAmount" value="${f.newPaymentAmount}" step="0.01" min="0" placeholder="Amount">
-              </div>
-              <div class="field" style="margin-bottom:0;">
-                <input type="date" id="d-newPaymentDate" value="${f.newPaymentDate}">
-              </div>
-              <button type="button" class="btn-small" id="addPaymentLogBtn">${ICONS.plus} Add</button>
-            </div>
-          `; })()}
+          <div class="section-title" style="margin-top:4px;">How is it getting to you?</div>
+          <div class="segmented" style="margin-bottom:14px;">
+            <button type="button" class="${!f.usesReshipper?"active":""}" id="im-routeDirect">Direct to me</button>
+            <button type="button" class="${f.usesReshipper?"active":""}" id="im-routeReshipper">Via a reshipper</button>
+          </div>
+          ${f.usesReshipper ? `
+          <div class="field"><label>Reshipper</label>
+            <input type="text" id="im-reshipperName" list="im-reshipperList" value="${escapeAttr(f.reshipperName)}" placeholder="e.g. Buyee, Tenso, MyUS">
+            <datalist id="im-reshipperList">${reshippers.map(r=>`<option value="${escapeAttr(r)}">`).join("")}</datalist></div>` : ""}
+
+          <div class="section-title" style="margin-top:4px;">Fees</div>
           <div class="form-grid">
-            <div class="field">
-              <label>Payment due date</label>
-              <input type="date" id="d-paymentDueDate" value="${f.paymentDueDate}">
-            </div>
-            <div></div>
+            ${IMPORT_FEE_FIELDS.filter(([,,resOnly])=>!resOnly || f.usesReshipper).map(([key,label])=>`
+              <div class="field"><label>${label}</label><input type="number" data-im-fee="${key}" value="${escapeAttr(f[key])}" min="0" step="0.01" placeholder="0.00"></div>`).join("")}
           </div>
 
-          <div class="section-title">Delivery</div>
-          <div class="form-grid">
-            <div class="field">
-              <label>Delivery due date</label>
-              <input type="date" id="d-deliveryDueDate" value="${f.deliveryDueDate}">
-            </div>
-            <div></div>
-          </div>
-
-          <div class="field">
-            <label>Notes (optional)</label>
-            <input type="text" id="d-notes" value="${escapeAttr(f.notes)}">
-          </div>
-
-          <div style="display:flex;gap:10px;margin-top:14px;">
-            <button class="btn-primary" id="saveDistributorBtn">${isNew ? "Add Product" : "Save Changes"}</button>
-            ${!isNew ? `<button class="btn-secondary" id="deleteDistributorModalBtn" style="border-color:var(--red);color:var(--red);">${ICONS.trash} Delete</button>` : ""}
-          </div>
+          <div class="field"><label>Notes</label><textarea id="im-notes">${escapeHTML(f.notes)}</textarea></div>
+          <div class="card kv-card" id="importSummaryCard" style="margin-bottom:14px;">${importSummaryHTML(f)}</div>
+          <button class="btn-primary block" id="saveImportBtn">${isNew ? "Add Import" : "Save Changes"}</button>
         </div>
       </div>
-    </div>
-  `;
-  attachDistributorModalEvents();
-}
-
-// The paid / owed / status line at the top of the modal's Payment section.
-// Split out so it can be refreshed in place when quantity or cost is
-// edited (which changes what's owed) without re-rendering the whole form
-// and losing the cursor in whichever field is being typed in.
-function distributorPaymentSummaryInnerHTML(f, totalCost){
-  const paidSoFar = f.paymentLog.reduce((s,p)=>s+(p.amount||0),0);
-  const owed = Math.max(0, totalCost - paidSoFar);
-  const statusLabel = owed<=0.004 && totalCost>0 ? ["chip-delivered","Paid"] : paidSoFar>0.004 ? ["chip-shipped","Partial"] : ["chip-cancelled","Unpaid"];
-  return `
-    <span class="status-chip ${statusLabel[0]}">${statusLabel[1]}</span>
-    <span class="dim" style="font-size:12.5px;">${fmtMoney(paidSoFar)} paid of ${fmtMoney(totalCost)}${owed>0.004?` &middot; ${fmtMoney(owed)} owed`:""}${paidSoFar-totalCost>0.004?` &middot; ${fmtMoney(paidSoFar-totalCost)} credit owed to you`:""}</span>
-    ${owed>0.004 ? `<button type="button" class="btn-small" id="markFullyPaidBtn" style="margin-left:auto;">Mark Fully Paid</button>` : ""}
-  `;
-}
-
-function updateDistributorTotals(){
-  const f = distributorFormState;
-  const qty = parseInt(f.quantityAllocated,10) || parseInt(f.quantityOrdered,10) || 0;
-  const cost = (parseFloat(f.costPerUnit)||0) * qty;
-  const profit = ((parseFloat(f.rrp)||0) - (parseFloat(f.costPerUnit)||0)) * qty;
-  const c = document.getElementById("distributorTotalCostValue"); if(c) c.textContent = fmtMoney(cost);
-  const p = document.getElementById("distributorExpectedProfitValue"); if(p) p.textContent = fmtMoney(profit);
-  const summary = document.getElementById("distributorPaymentSummary");
-  if(summary){
-    summary.innerHTML = distributorPaymentSummaryInnerHTML(f, cost);
-    bindMarkFullyPaid();
-  }
-}
-
-function bindMarkFullyPaid(){
-  const btn = document.getElementById("markFullyPaidBtn");
-  if(!btn) return;
-  btn.addEventListener("click", ()=>{
-    const f = distributorFormState;
-    const qty = parseInt(f.quantityAllocated,10) || parseInt(f.quantityOrdered,10) || 0;
-    const total = (parseFloat(f.costPerUnit)||0) * qty;
-    const paidSoFar = f.paymentLog.reduce((s,p)=>s+(p.amount||0),0);
-    const remaining = total - paidSoFar;
-    if(remaining<=0.004) return;
-    f.paymentLog.push({ id: uid(), date: todayISO(), amount: remaining, isNew: true });
-    renderDistributorModal();
-  });
-}
-
-function attachDistributorModalEvents(){
-  const byId = id => document.getElementById(id);
-  byId("closeDistributorModal").addEventListener("click", ()=>{
-    document.getElementById("modalRoot").innerHTML = "";
-    distributorFormState = null; distributorModalId = null;
-  });
-  byId("d-name").addEventListener("input", e=>{ distributorFormState.name = e.target.value; });
-  byId("d-category").addEventListener("change", e=>{ distributorFormState.category = e.target.value; renderDistributorModal(); });
-  if(byId("d-customCategory")) byId("d-customCategory").addEventListener("input", e=>{ distributorFormState.customCategory = e.target.value; });
-  byId("d-orderReference").addEventListener("input", e=>{ distributorFormState.orderReference = e.target.value; });
-  byId("d-qtyOrdered").addEventListener("input", e=>{ distributorFormState.quantityOrdered = e.target.value; updateDistributorTotals(); });
-  byId("d-qtyAllocated").addEventListener("input", e=>{ distributorFormState.quantityAllocated = e.target.value; updateDistributorTotals(); });
-  byId("d-costPerUnit").addEventListener("input", e=>{ distributorFormState.costPerUnit = e.target.value; updateDistributorTotals(); });
-  byId("d-rrp").addEventListener("input", e=>{ distributorFormState.rrp = e.target.value; updateDistributorTotals(); });
-  if(byId("d-newPaymentAmount")) byId("d-newPaymentAmount").addEventListener("input", e=>{ distributorFormState.newPaymentAmount = e.target.value; });
-  if(byId("d-newPaymentDate")) byId("d-newPaymentDate").addEventListener("change", e=>{ distributorFormState.newPaymentDate = e.target.value; });
-  if(byId("addPaymentLogBtn")) byId("addPaymentLogBtn").addEventListener("click", ()=>{
-    const f = distributorFormState;
-    const amount = parseFloat(f.newPaymentAmount);
-    if(isNaN(amount) || amount<=0){ showToast("Enter a valid payment amount", "close"); return; }
-    const date = f.newPaymentDate || todayISO();
-    // isNew marks an entry added during THIS editing session — its tax
-    // record is only written when the form is actually saved, so adding a
-    // payment and then cancelling the modal doesn't leave a record behind
-    // for a payment that was never kept.
-    f.paymentLog.push({ id: uid(), date, amount, isNew: true });
-    f.newPaymentAmount = "";
-    renderDistributorModal();
-  });
-  bindMarkFullyPaid();
-  document.querySelectorAll("[data-remove-payment-log]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      distributorFormState.paymentLog.splice(parseInt(btn.dataset.removePaymentLog,10), 1);
-      renderDistributorModal();
-    });
-  });
-  byId("d-paymentDueDate").addEventListener("change", e=>{ distributorFormState.paymentDueDate = e.target.value; });
-  byId("d-deliveryDueDate").addEventListener("change", e=>{ distributorFormState.deliveryDueDate = e.target.value; });
-  byId("d-notes").addEventListener("input", e=>{ distributorFormState.notes = e.target.value; });
-  byId("saveDistributorBtn").addEventListener("click", saveDistributorItem);
-  const delBtn = byId("deleteDistributorModalBtn");
-  if(delBtn) delBtn.addEventListener("click", ()=>{
-    const existing = state.distributorItems.find(d=>d.id===distributorModalId);
-    if(!confirm(`Delete "${existing ? existing.name : 'this product'}" from Distributor Orders? This can't be undone.`)) return;
-    state.distributorItems = state.distributorItems.filter(d=>d.id!==distributorModalId);
-    saveState();
-    document.getElementById("modalRoot").innerHTML = "";
-    distributorFormState = null; distributorModalId = null;
-    showToast("Deleted");
-    if(ui.tab==="distributor") renderView();
-  });
-}
-
-function saveDistributorItem(){
-  const f = distributorFormState;
-  const name = f.name.trim();
-  if(!name){ showToast("Enter a product name", "close"); return; }
-  const effCat = f.category==="Other" && f.customCategory.trim() ? f.customCategory.trim() : f.category;
-  const quantityOrdered = Math.max(1, parseInt(f.quantityOrdered,10)||1);
-  // Blank/invalid allocated quantity defaults back to the ordered amount
-  // — only an explicit, deliberately-lower number counts as a real cut.
-  const quantityAllocated = (f.quantityAllocated===""||f.quantityAllocated==null||isNaN(parseInt(f.quantityAllocated,10)))
-    ? quantityOrdered : Math.max(0, parseInt(f.quantityAllocated,10));
-  const costPerUnit = parseFloat(f.costPerUnit)||0;
-  const rrp = parseFloat(f.rrp)||0;
-  // Payment status is no longer stored directly — it's derived from this
-  // log everywhere it's needed, so there's nothing here that can drift
-  // out of sync with the actual payments.
-  const paymentLog = f.paymentLog.map(p=>{
-    const e = { id: p.id==="legacy" ? uid() : p.id, date: p.date, amount: p.amount };
-    if(p.taxRecordPath) e.taxRecordPath = p.taxRecordPath;
-    return e;
-  });
-  // Tax records follow what's actually kept: payments removed during this
-  // edit have their record deleted, and payments newly added during it
-  // get one written now (not at the moment they were typed in, so a
-  // cancelled edit leaves nothing behind).
-  const original = distributorModalId==="new" ? null : state.distributorItems.find(d=>d.id===distributorModalId);
-  const keptIds = new Set(f.paymentLog.map(p=>p.id));
-  ((original && original.paymentLog) || []).forEach(p=>{
-    if(!keptIds.has(p.id) && p.taxRecordPath) deleteDistributorPaymentTaxRecord(p.taxRecordPath);
-  });
-  f.paymentLog.forEach((p,i)=>{
-    if(!p.isNew) return;
-    const entry = paymentLog[i];
-    saveDistributorPaymentTaxRecord(name, f.orderReference.trim(), p.amount, p.date).then(path=>{
-      if(path){ entry.taxRecordPath = path; saveState(); }
-    });
-  });
-
-  const payload = {
-    name, category: effCat, orderReference: f.orderReference.trim(),
-    quantityOrdered, quantityAllocated,
-    costPerUnit, rrp,
-    paymentLog,
-    paymentDueDate: f.paymentDueDate || null, deliveryDueDate: f.deliveryDueDate || null,
-    notes: f.notes.trim()
+    </div>`;
+  const byId = id=>document.getElementById(id);
+  const refreshSummary = ()=>{ const c = byId("importSummaryCard"); if(c) c.innerHTML = importSummaryHTML(f); };
+  const bind = (id, key, rerender)=>{
+    const el = byId(id); if(!el) return;
+    el.addEventListener(rerender?"change":"input", e=>{ f[key] = e.target.value; rerender ? renderImportModal() : refreshSummary(); });
   };
+  byId("closeImportModal").addEventListener("click", ()=>{ root.innerHTML = ""; importFormState = null; importModalId = null; });
+  bind("im-name","name"); bind("im-category","category",true); bind("im-customCategory","customCategory");
+  bind("im-store","store"); bind("im-country","country"); bind("im-orderReference","orderReference");
+  bind("im-trackingNumber","trackingNumber"); bind("im-orderDate","orderDate"); bind("im-expectedArrival","expectedArrival");
+  bind("im-quantity","quantity"); bind("im-costPerUnit","costPerUnit"); bind("im-resalePerUnit","resalePerUnit");
+  bind("im-reshipperName","reshipperName"); bind("im-notes","notes");
+  byId("im-routeDirect").addEventListener("click", ()=>{ f.usesReshipper = false; renderImportModal(); });
+  byId("im-routeReshipper").addEventListener("click", ()=>{ f.usesReshipper = true; renderImportModal(); });
+  document.querySelectorAll("[data-im-fee]").forEach(el=>el.addEventListener("input", e=>{ f[el.dataset.imFee] = e.target.value; refreshSummary(); }));
+  byId("saveImportBtn").addEventListener("click", saveImportItem);
+}
 
-  if(distributorModalId==="new"){
-    state.distributorItems.unshift({
-      id: uid(), ...payload, delivered:false, deliveredDate:null, stockItemId:null, quantityDelivered:0, dateAdded: todayISO()
+function saveImportItem(){
+  const f = importFormState;
+  if(!f.name.trim()){ showToast("Enter a product name", "close"); return; }
+  if(f.usesReshipper && !f.reshipperName.trim()){ showToast("Enter the reshipper's name", "close"); return; }
+  const rec = importFormAsRecord(f);
+  if(importModalId==="new"){
+    state.importItems.unshift({
+      id: uid(), ...rec, status: rec.usesReshipper ? "ordered" : "ordered",
+      delivered:false, deliveredDate:null, quantityReceived:0, stockItemId:null, dateAdded: todayISO()
     });
-    showToast("Added to Distributor Orders");
+    showToast("Import added");
   } else {
-    const existing = state.distributorItems.find(d=>d.id===distributorModalId);
-    // quantityDelivered/delivered/deliveredDate/stockItemId are managed by
-    // the row's own Mark Delivered action, not this form — Object.assign
-    // only touches the fields in payload, so editing a product's cost or
-    // dates here never resets how much of it has already arrived.
-    if(existing) Object.assign(existing, payload);
+    const existing = state.importItems.find(d=>d.id===importModalId);
+    if(existing){
+      Object.assign(existing, rec);
+      // Switching a shipment from reshipper back to direct can't leave it
+      // sitting in a reshipper-only status.
+      if(!existing.usesReshipper && existing.status==="at_reshipper") existing.status = "in_transit";
+      // A quantity edit shouldn't let more be marked received than exists.
+      if((existing.quantityReceived||0) >= existing.quantity && !existing.delivered){
+        existing.delivered = true; existing.deliveredDate = todayISO(); existing.status = "delivered";
+      }
+    }
     showToast("Updated");
   }
   saveState();
   document.getElementById("modalRoot").innerHTML = "";
-  distributorFormState = null; distributorModalId = null;
-  if(ui.tab==="distributor") renderView();
+  importFormState = null; importModalId = null;
+  if(ui.tab==="imports") renderView();
 }
 
 let addOrderFormState = null;
@@ -3818,6 +3331,20 @@ function orderDetailModal(orderId){
               <span class="hint" style="margin:0;">Not out yet? Track it as a preorder.</span>
             </div>`;
             return "";
+          })()}
+          ${(()=>{
+            if(p.status==="delivered" || p.status==="cancelled") return "";
+            const presoldItems = preorderItemsForOrder(p).filter(i=>i.presale);
+            if(presoldItems.length) return `<div style="margin:-4px 0 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="status-chip" style="background:var(--green-bg);color:var(--green);">Presold</span>
+              <span class="hint" style="margin:0;">${presoldItems.length>1 ? presoldItems.length+" items" : escapeHTML(presaleChipText(presoldItems[0].presale))} — recorded as a sale when it arrives.</span>
+              <button class="btn-small" id="editPresoldBtn">Edit</button>
+              <button class="btn-small" id="removePresoldBtn">Remove Presold</button>
+            </div>`;
+            return `<div style="margin:-4px 0 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button class="btn-small" id="markPresoldBtn" title="Already sold this before it arrives? Log the sale price and it's recorded automatically on arrival">Mark as Presold</button>
+              <span class="hint" style="margin:0;">Sold it before it arrives? Log the price.</span>
+            </div>`;
           })()}
           <div style="margin:-4px 0 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <button class="btn-small" id="orderToExpenseBtn" title="Not a resale purchase? Move it out of Orders and into Expenses">Mark as Expense</button>
@@ -4085,6 +3612,14 @@ function orderDetailModal(orderId){
     orderDetailModal(orderId);
     if(ui.tab==="orders") renderView();
   });
+  const markPresoldBtn = document.getElementById("markPresoldBtn");
+  if(markPresoldBtn) markPresoldBtn.addEventListener("click", ()=>openPresoldModal({orderId}));
+  const editPresoldBtn = document.getElementById("editPresoldBtn");
+  if(editPresoldBtn) editPresoldBtn.addEventListener("click", ()=>openPresoldModal({orderId}));
+  const removePresoldBtn = document.getElementById("removePresoldBtn");
+  if(removePresoldBtn) removePresoldBtn.addEventListener("click", ()=>{
+    removePresoldFromOrder(p); saveState(); showToast("Presold removed"); orderDetailModal(orderId);
+  });
   const unmarkPreorderBtn = document.getElementById("unmarkPreorderBtn");
   if(unmarkPreorderBtn) unmarkPreorderBtn.addEventListener("click", ()=>{
     if(!unmarkOrderPreorder(p)){ showToast("Can't remove — some of these items already have sales", "close"); return; }
@@ -4113,7 +3648,7 @@ function orderDetailModal(orderId){
         p.addedToStockId = item.id;
       } else {
         const relatedItems = preorderItemsForOrder(p);
-        relatedItems.forEach(linkedItem=>{ linkedItem.isPreorder = false; linkedItem.needsAttention = false; });
+        relatedItems.forEach(linkedItem=>{ linkedItem.isPreorder = false; linkedItem.needsAttention = false; settlePresale(linkedItem); });
       }
     }
     orderStatusEditing = null;
@@ -4601,7 +4136,7 @@ function bindPkcResultEvents(){
         ? state.items.filter(i=>i.id===orderKey.replace("__no_order__","") && i.isPreorder)
         : state.items.filter(i=>i.orderNumber===orderKey && i.isPreorder);
       if(!relatedItems.length) return;
-      relatedItems.forEach(i=>{ i.isPreorder = false; i.needsAttention = false; });
+      relatedItems.forEach(i=>{ i.isPreorder = false; i.needsAttention = false; settlePresale(i); });
       saveState();
       showToast(relatedItems.length>1 ? `${relatedItems.length} items from this order moved to Stock` : `${relatedItems[0].name} moved to Stock`);
       // Full refresh, not just renderPkcResults() — this changes data
@@ -7230,12 +6765,14 @@ function detailHTML(itemId){
       <div style="display:flex;align-items:center;gap:14px;min-width:0;">
         ${itemThumb(item, 52)}
         <div style="min-width:0;">
-          <h2>${escapeHTML(item.name)} ${item.isPreorder ? `<span class="status-chip chip-shipped" style="vertical-align:middle;">Preorder</span>` : ""}</h2>
+          <h2>${escapeHTML(item.name)} ${item.isPreorder ? `<span class="status-chip chip-shipped" style="vertical-align:middle;">Preorder</span>` : ""} ${item.isPreorder && item.presale ? `<span style="vertical-align:middle;">${presaleChipHTML(item.presale)}</span>` : ""}</h2>
           <div class="meta">${escapeHTML(item.category)} · ${escapeHTML(item.retailer||"Unknown retailer")}${item.isPreorder && item.expectedArrival ? ` · Expected ${formatDate(item.expectedArrival)}` : ""}</div>
         </div>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         ${item.isPreorder && item.retailer!=="Pokemon Center" && item.paymentMade===false && !item.isDispatched ? `<button class="btn-secondary" id="markDispatchedBtn">${ICONS.check} Mark Dispatched</button>` : ""}
+        ${item.isPreorder ? `<button class="btn-secondary" id="presoldBtn">${item.presale ? "Edit Presold" : "Mark as Presold"}</button>` : ""}
+        ${item.isPreorder && item.presale ? `<button class="btn-secondary" id="removePresoldItemBtn">Remove Presold</button>` : ""}
         ${item.isPreorder ? `<button class="btn-primary" id="markArrivedBtn">${ICONS.check} Mark Arrived</button>` : (remaining>0 ? `<button class="btn-primary" id="sellBtn">${ICONS.check} Mark as Sold</button>` : "")}
       </div>
     </div>
@@ -7389,11 +6926,16 @@ function attachDetailEvents(){
   const sellBtn = document.getElementById("sellBtn");
   if(sellBtn) sellBtn.addEventListener("click", ()=>openSellSheet(ui.detailItemId));
 
+  const presoldBtn = document.getElementById("presoldBtn");
+  if(presoldBtn) presoldBtn.addEventListener("click", ()=>openPresoldModal({itemId:item.id}));
+  const removePresoldItemBtn = document.getElementById("removePresoldItemBtn");
+  if(removePresoldItemBtn) removePresoldItemBtn.addEventListener("click", ()=>{ delete item.presale; saveState(); showToast("Presold removed"); render(); });
   const markArrivedBtn = document.getElementById("markArrivedBtn");
   if(markArrivedBtn) markArrivedBtn.addEventListener("click", ()=>{
     item.isPreorder = false;
+    const wasPresold = settlePresale(item);
     saveState();
-    showToast(`${item.name} moved to Stock`);
+    showToast(wasPresold ? `${item.name} moved to Stock and recorded as sold` : `${item.name} moved to Stock`);
     render();
   });
 
@@ -8774,6 +8316,7 @@ function mergeSyncResults(results){
           relatedItems.forEach(linkedItem=>{
             linkedItem.isPreorder = false;
             linkedItem.needsAttention = false;
+            settlePresale(linkedItem);
           });
           if(relatedItems.length) addedCount++;
         }
@@ -8823,6 +8366,199 @@ function namesLikelyMatch(a, b){
   const longerSet = new Set(wordsA.length <= wordsB.length ? wordsB : wordsA);
   const overlap = shorter.filter(w=>longerSet.has(w)).length;
   return overlap / shorter.length >= 0.6;
+}
+
+// ---- Presold: sold before it has arrived --------------------------------
+// A presold item carries a `presale` record (price, quantity, platform,
+// fees, date). It stays in Preorders / Imports like any other not-yet-arrived
+// item, and the moment it arrives the sale is recorded automatically at the
+// price entered — profit then works exactly like any other sale.
+function settlePresale(item){
+  const ps = item && item.presale;
+  if(!ps) return false;
+  const already = (item.sales||[]).reduce((s,x)=>s+(x.quantitySold||0),0);
+  const q = Math.min(ps.quantity||item.quantityPurchased, item.quantityPurchased - already);
+  const scale = ps.quantity>0 ? q/ps.quantity : 1;
+  delete item.presale;
+  if(q<=0) return false;
+  if(!Array.isArray(item.sales)) item.sales = [];
+  item.sales.push({
+    id: uid(), quantitySold: q, salePricePerUnit: ps.pricePerUnit||0,
+    fees: (ps.fees||0) * scale, platform: ps.platform || PLATFORMS[0],
+    saleDate: ps.date || todayISO(), presold: true
+  });
+  item.wasPresold = true;
+  return true;
+}
+
+function presaleChipText(ps){ const q = ps.remaining!=null ? ps.remaining : ps.quantity; return `${q} × ${fmtMoney(ps.pricePerUnit)}`; }
+function presaleChipHTML(ps){
+  const q = ps.remaining!=null ? ps.remaining : ps.quantity;
+  return `<span class="status-chip" style="background:var(--green-bg);color:var(--green);">Presold · ${q} × ${fmtMoney(ps.pricePerUnit)}</span>`;
+}
+
+let presoldForm = null;
+
+// opts: { orderId } | { itemId } | { importId }
+function openPresoldModal(opts){
+  let lines = [], title = "";
+  let existingPresale = null;
+  if(opts.orderId){
+    const p = state.pendingOrders.find(o=>o.id===opts.orderId);
+    if(!p) return;
+    if(p.status==="delivered" || p.status==="cancelled"){ showToast("This order has already arrived or was cancelled", "close"); return; }
+    title = `${p.retailer}${p.orderNumber ? " · "+p.orderNumber : ""}`;
+    const items = preorderItemsForOrder(p);
+    if(items.length){
+      lines = items.map(i=>({ itemId:i.id, name:i.name, quantity:i.quantityPurchased, unitCost:i.purchasePricePerUnit,
+        price: i.presale ? String(i.presale.pricePerUnit) : "", qtySold: i.presale ? i.presale.quantity : i.quantityPurchased }));
+      const withPs = items.find(i=>i.presale); if(withPs) existingPresale = withPs.presale;
+    } else if(p.lineItems && p.lineItems.length){
+      lines = p.lineItems.map(l=>{ const q = l.quantity||1;
+        return { itemId:null, name:l.name, quantity:q, unitCost:(l.price||0)+orderLinePostageShare(p,l)/q, price:"", qtySold:q }; });
+    } else {
+      lines = [{ itemId:null, name:`${p.retailer} order`, quantity:1, unitCost:p.price||0, price:"", qtySold:1 }];
+    }
+  } else if(opts.itemId){
+    const i = state.items.find(x=>x.id===opts.itemId);
+    if(!i) return;
+    title = i.name;
+    lines = [{ itemId:i.id, name:i.name, quantity:i.quantityPurchased, unitCost:i.purchasePricePerUnit,
+      price: i.presale ? String(i.presale.pricePerUnit) : "", qtySold: i.presale ? i.presale.quantity : i.quantityPurchased }];
+    existingPresale = i.presale || null;
+  } else if(opts.importId){
+    const d = state.importItems.find(x=>x.id===opts.importId);
+    if(!d) return;
+    title = d.name;
+    const rem = importRemainingQty(d);
+    lines = [{ importId:d.id, name:d.name, quantity:rem, unitCost:importLandedPerUnit(d),
+      price: d.presale ? String(d.presale.pricePerUnit) : "", qtySold: d.presale ? (d.presale.remaining!=null?d.presale.remaining:d.presale.quantity) : rem }];
+    existingPresale = d.presale || null;
+  } else return;
+  presoldForm = {
+    opts, title, lines,
+    platform: existingPresale && existingPresale.platform ? existingPresale.platform : PLATFORMS[0],
+    fees: existingPresale && existingPresale.fees ? String(existingPresale.fees) : "",
+    date: existingPresale && existingPresale.date ? existingPresale.date : todayISO()
+  };
+  renderPresoldModal();
+}
+
+function presoldTotals(f){
+  let revenue = 0, cost = 0;
+  f.lines.forEach(l=>{
+    const q = Math.min(Math.max(0, parseInt(l.qtySold,10)||0), l.quantity);
+    revenue += (parseFloat(l.price)||0) * q;
+    cost += (l.unitCost||0) * q;
+  });
+  const fees = parseFloat(f.fees)||0;
+  return { revenue, fees, profit: revenue - fees - cost };
+}
+
+function closePresoldModal(){
+  const f = presoldForm;
+  presoldForm = null;
+  if(f && f.opts.orderId) orderDetailModal(f.opts.orderId);
+  else document.getElementById("modalRoot").innerHTML = "";
+}
+
+function renderPresoldModal(){
+  const f = presoldForm;
+  const isOrderNoItems = f.opts.orderId && f.lines.every(l=>!l.itemId);
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `
+    <div class="modal-backdrop open" id="presoldBackdrop">
+      <div class="modal" style="width:480px;max-height:88vh;overflow-y:auto;">
+        <div class="modal-header">
+          <h2>Mark as Presold</h2>
+          <button class="icon-btn" id="closePresold">${ICONS.close}</button>
+        </div>
+        <div class="modal-body">
+          <div class="hint" style="margin:0 0 12px;">${escapeHTML(f.title)} — sold before it arrives. The sale is recorded automatically at this price when it lands in Stock.${isOrderNoItems ? " It will be tracked under Preorders until it arrives." : ""}</div>
+          ${f.lines.map((l,idx)=>`
+            <div class="card" style="padding:12px 14px;margin-bottom:10px;">
+              <div style="font-weight:600;font-size:13px;margin-bottom:8px;">${escapeHTML(l.name)} <span class="dim" style="font-weight:500;">· cost ${fmtMoney(l.unitCost)} each</span></div>
+              <div class="form-grid" style="margin-top:0;">
+                <div class="field" style="margin-bottom:0;"><label>Sold for (each)</label><input type="number" data-ps-price="${idx}" value="${escapeAttr(l.price)}" min="0" step="0.01"></div>
+                <div class="field" style="margin-bottom:0;"><label>Quantity sold (of ${l.quantity})</label><input type="number" data-ps-qty="${idx}" value="${l.qtySold}" min="1" max="${l.quantity}" step="1"></div>
+              </div>
+            </div>`).join("")}
+          <div class="form-grid">
+            <div class="field"><label>Platform</label>
+              <select id="ps-platform">${PLATFORMS.map(p=>`<option ${f.platform===p?"selected":""}>${p}</option>`).join("")}</select></div>
+            <div class="field"><label>Fees / postage (total)</label><input type="number" id="ps-fees" value="${escapeAttr(f.fees)}" min="0" step="0.01" placeholder="0.00"></div>
+            <div class="field"><label>Date sold</label><input type="date" id="ps-date" value="${f.date}"></div>
+          </div>
+          <div class="card kv-card" style="margin-bottom:14px;">
+            <div class="kv-row"><span class="k">Sale total</span><span class="v" id="ps-revenue"></span></div>
+            <div class="kv-row"><span class="k">Expected profit</span><span class="v" id="ps-profit"></span></div>
+          </div>
+          <button class="btn-primary block" id="savePresold">Save Presold</button>
+        </div>
+      </div>
+    </div>`;
+  const byId = id=>document.getElementById(id);
+  const refresh = ()=>{
+    const t = presoldTotals(f);
+    byId("ps-revenue").textContent = fmtMoney(t.revenue);
+    const pe = byId("ps-profit"); pe.textContent = fmtMoney(t.profit); pe.style.color = t.profit>=0 ? "var(--green)" : "var(--red)";
+  };
+  refresh();
+  byId("closePresold").addEventListener("click", closePresoldModal);
+  document.querySelectorAll("[data-ps-price]").forEach(el=>el.addEventListener("input", e=>{ f.lines[+el.dataset.psPrice].price = e.target.value; refresh(); }));
+  document.querySelectorAll("[data-ps-qty]").forEach(el=>el.addEventListener("input", e=>{ f.lines[+el.dataset.psQty].qtySold = e.target.value; refresh(); }));
+  byId("ps-platform").addEventListener("change", e=>{ f.platform = e.target.value; });
+  byId("ps-fees").addEventListener("input", e=>{ f.fees = e.target.value; refresh(); });
+  byId("ps-date").addEventListener("change", e=>{ f.date = e.target.value; });
+  byId("savePresold").addEventListener("click", savePresold);
+}
+
+function savePresold(){
+  const f = presoldForm;
+  // Validate every line before touching any data.
+  for(const l of f.lines){
+    const price = parseFloat(l.price);
+    const q = parseInt(l.qtySold,10);
+    if(isNaN(price) || price<0){ showToast("Enter what each one sold for", "close"); return; }
+    if(isNaN(q) || q<1 || q>l.quantity){ showToast(`Quantity for ${l.name} must be between 1 and ${l.quantity}`, "close"); return; }
+  }
+  const revenueTotal = f.lines.reduce((s,l)=>s+(parseFloat(l.price)||0)*(parseInt(l.qtySold,10)||0),0);
+  const totalFees = parseFloat(f.fees)||0;
+  const make = l=>{
+    const q = parseInt(l.qtySold,10), price = parseFloat(l.price);
+    const share = revenueTotal>0 ? (price*q)/revenueTotal : 1/f.lines.length;
+    return { pricePerUnit: price, quantity: q, platform: f.platform, fees: totalFees*share, date: f.date || todayISO() };
+  };
+  if(f.opts.orderId){
+    const p = state.pendingOrders.find(o=>o.id===f.opts.orderId);
+    if(!p) return;
+    let items = preorderItemsForOrder(p);
+    if(!items.length){
+      // Not tracked as items yet — track it as a preorder first so it behaves
+      // like every other not-yet-arrived order, then attach the presale.
+      const made = markOrderAsPreorder(p);
+      if(!made){ showToast("This order can't be marked as presold", "close"); return; }
+      items = made;
+      f.lines.forEach((l,idx)=>{ if(made[idx]) l.itemId = made[idx].id; });
+    }
+    f.lines.forEach(l=>{ const it = state.items.find(i=>i.id===l.itemId); if(it) it.presale = make(l); });
+  } else if(f.opts.itemId){
+    const it = state.items.find(i=>i.id===f.opts.itemId);
+    if(it) it.presale = make(f.lines[0]);
+  } else if(f.opts.importId){
+    const d = state.importItems.find(i=>i.id===f.opts.importId);
+    if(d){ const ps = make(f.lines[0]); ps.remaining = ps.quantity; d.presale = ps; }
+  }
+  saveState();
+  showToast("Marked as presold");
+  const wasOrder = f.opts.orderId, tab = ui.tab;
+  presoldForm = null;
+  if(wasOrder) orderDetailModal(wasOrder); else document.getElementById("modalRoot").innerHTML = "";
+  if(tab==="orders" || tab==="imports" || tab==="stock" || ui.detailItemId) renderView();
+}
+
+function removePresoldFromOrder(order){
+  preorderItemsForOrder(order).forEach(i=>{ delete i.presale; });
 }
 
 // ---- Marking an already-detected order as a preorder -------------------
