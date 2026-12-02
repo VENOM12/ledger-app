@@ -280,6 +280,10 @@ if(state.invoiceSettings.defaultBankDetails===undefined) state.invoiceSettings.d
 if(!Array.isArray(state.distributorItems)) state.distributorItems = [];
 if(!state.distributorName) state.distributorName = "";
 if(!Array.isArray(state.importItems)) state.importItems = [];
+if(!state.recordedSaleKeys || typeof state.recordedSaleKeys!=="object") state.recordedSaleKeys = {};
+if(!Array.isArray(state.autoSaleLog)) state.autoSaleLog = [];
+if(!state.ebaySync) state.ebaySync = { trackFrom: null, lastSync: null, lastError: null };
+if(!state.resync) state.resync = { emailAmt: 30, emailUnit: "days", ebayAmt: 90, ebayUnit: "days" };
 
 let ui = { tab: "dashboard", period: "Month", stockFilter: "In Stock", stockCategoryFilter: "All", search: "", detailItemId: null, chartType: "line" };
 let licenseExpiresAt = null; // shown next to "Saved locally" in the sidebar once known
@@ -3380,7 +3384,8 @@ function orderDetailModal(orderId){
             `}
             ${kvRow("Carrier", p.carrier ? escapeHTML(p.carrier) : "—")}
             ${kvRow("Tracking number", p.trackingNumber ? escapeHTML(p.trackingNumber) : "—")}
-            ${kvRow("Estimated delivery", p.expectedDelivery ? formatDate(p.expectedDelivery) + (p.expectedDeliveryTime ? " · "+escapeHTML(p.expectedDeliveryTime) : "") : "—")}
+            ${kvRow(p.collectBy ? "Collect by" : "Estimated delivery", p.expectedDelivery ? formatDate(p.expectedDelivery) + (p.expectedDeliveryTime ? " · "+escapeHTML(p.expectedDeliveryTime) : "") : "—")}
+            ${p.collectStore ? kvRow("Collect from", escapeHTML(p.collectStore)+" store") : ""}
             ${kvRow("Sent to", p.toEmail ? escapeHTML(p.toEmail) : "—")}
             ${kvRow("Recipient name", p.recipientName ? escapeHTML(p.recipientName) : "—")}
             ${kvRow("Delivery address", p.deliveryAddress ? escapeHTML(p.deliveryAddress) : "—")}
@@ -4264,8 +4269,9 @@ function soldHTML(){
     <div class="segmented" style="margin-bottom:14px;">
       <button class="${soldUI.subTab==='items'?'active':''}" data-sold-subtab="items">Sold Items</button>
       <button class="${soldUI.subTab==='detected'?'active':''}" data-sold-subtab="detected">Detected Sales${state.pendingSales.length ? ` (${state.pendingSales.length})` : ""}</button>
+      <button class="${soldUI.subTab==='ebay'?'active':''}" data-sold-subtab="ebay">eBay Sync</button>
     </div>
-    ${soldUI.subTab==='items' ? soldItemsContentHTML() : detectedSalesContentHTML()}
+    ${soldUI.subTab==='items' ? soldItemsContentHTML() : soldUI.subTab==='ebay' ? ebaySyncContentHTML() : detectedSalesContentHTML()}
   `;
 }
 
@@ -4302,7 +4308,9 @@ function detectedSalesContentHTML(){
           <div class="card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
             <div style="min-width:0;flex:1;">
               <div style="font-weight:700;font-size:13.5px;">${escapeHTML(p.platform||"Unknown")} <span class="mono dim" style="font-weight:500;">${p.netAmount!=null ? fmtMoney(p.netAmount) : "—"}</span></div>
-              <div class="hint" style="margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${formatDate(p.saleDate)} · Qty ${p.quantitySold || "—"}${p.productNameHint ? ` · ${escapeHTML(p.productNameHint)}` : ""}</div>
+              <div class="hint" style="margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${formatDate(p.saleDate)} · Qty ${p.quantitySold || "—"}${p.productNameHint ? ` · ${escapeHTML(p.productNameHint)}` : ""}${p.sku ? ` · SKU ${escapeHTML(p.sku)}` : ""}</div>
+              ${p.reason ? `<div class="hint" style="margin:2px 0 0;color:var(--gold);">${escapeHTML(p.reason)}</div>` : ""}
+              ${pendingLooksRecorded(p) ? `<div class="hint" style="margin:2px 0 0;color:var(--red);">Looks like this may already be recorded — check before matching</div>` : ""}
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0;">
               <button class="btn-small" data-match-sale="${p.id}">Match to Item</button>
@@ -4573,7 +4581,9 @@ function attachSoldEvents(){
     });
   });
 
-  if(soldUI.subTab==='items'){
+  if(soldUI.subTab==='ebay'){
+    attachEbaySyncEvents();
+  } else if(soldUI.subTab==='items'){
     document.getElementById("markSoldBtn").addEventListener("click", openPickItemToSellModal);
     document.getElementById("platformFilterSelect").addEventListener("change", e=>{
       soldUI.platformFilter = e.target.value; renderSoldResults();
@@ -4594,7 +4604,7 @@ function attachSoldEvents(){
     });
     document.querySelectorAll("[data-remove-sale]").forEach(btn=>{
       btn.addEventListener("click", ()=>{
-        state.pendingSales = state.pendingSales.filter(p=>p.id!==btn.dataset.removeSale);
+        removePendingSale(btn.dataset.removeSale, "dismissed");
         saveState();
         renderView();
       });
@@ -6805,6 +6815,7 @@ function detailHTML(itemId){
       </div>
     </div>
 
+    ${!item.isPreorder ? skuCardHTML(item) : ""}
     ${!item.isPreorder ? marketItemCardHTML(item) : ""}
 
     <div class="section-title">Edit Purchase</div>
@@ -6922,6 +6933,7 @@ function attachDetailEvents(){
 
   const item = state.items.find(i=>i.id===ui.detailItemId);
   if(!item) return;
+  attachSkuEvents(item);
 
   const sellBtn = document.getElementById("sellBtn");
   if(sellBtn) sellBtn.addEventListener("click", ()=>openSellSheet(ui.detailItemId));
@@ -7026,7 +7038,7 @@ function openSellSheet(itemId, prefill){
   sellFormState = {
     itemId, quantity: prefillQty,
     price: prefill && prefill.price!=null ? String(prefill.price) : "",
-    fees: "",
+    fees: prefill && prefill.fees ? String(prefill.fees) : "",
     platform: (prefill && prefill.platform) || "eBay",
     date: (prefill && prefill.date) || todayISO(),
     prefillNote: prefill ? true : false,
@@ -7167,21 +7179,26 @@ function updateSellTotals(){
 function confirmSale(){
   const item = state.items.find(i=>i.id===sellFormState.itemId);
   const f = sellFormState;
+  const pend = f.pendingSaleId ? state.pendingSales.find(p=>p.id===f.pendingSaleId) : null;
   item.sales.push({
     id: uid(),
     quantitySold: f.quantity,
     salePricePerUnit: parseFloat(f.price)||0,
     fees: parseFloat(f.fees)||0,
     platform: f.platform,
-    saleDate: f.date
+    saleDate: f.date,
+    ebayOrderId: pend ? (pend.ebayOrderId||pend.saleOrderNumber||undefined) : undefined,
+    ebayLineId: pend ? (pend.ebayLineId||undefined) : undefined
   });
+  if(pend){ ebayLearnFromMatch(pend, item); }
   // Only clears the detected sale now that it's actually been recorded —
   // this used to happen the moment a candidate item was picked, before
   // the sale was ever confirmed, which meant cancelling the sell sheet
   // afterward silently lost track of a real sale with nothing recorded
   // for it anywhere.
   if(f.pendingSaleId){
-    state.pendingSales = state.pendingSales.filter(p=>p.id!==f.pendingSaleId);
+    removePendingSale(f.pendingSaleId, "recorded");
+    resolvePendingSalesBySku();
   }
   saveState();
   closeSellSheet();
@@ -7307,8 +7324,10 @@ function accountBannerHTML(acc){
             <div class="hint" style="margin:0;">${escapeHTML(acc.host)} · ${acc.lastSyncISO ? "Last synced " + new Date(acc.lastSyncISO).toLocaleTimeString() : "Never synced"}</div>
           </div>
         </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn-small" data-reset-tracking="${acc.id}" title="Does a full re-scan of the last 30 days, not just recent mail — useful after a detection fix, so an older email that was previously missed gets a genuine fresh look.">Full Re-scan</button>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="hint" style="margin:0;">Go back</span>
+          ${lookbackControlHTML("resyncAmt-"+acc.id, "resyncUnit-"+acc.id, state.resync.emailAmt, state.resync.emailUnit)}
+          <button class="btn-small" data-reset-tracking="${acc.id}" title="Clears the 'already seen' marks and re-scans your mailbox over the window you choose — useful after a detection fix, so an older email that was previously missed gets a genuine fresh look.">Full Re-scan</button>
           <button class="btn-small" data-remove-account="${acc.id}" style="border-color:var(--red);color:var(--red);">Remove</button>
         </div>
       </div>
@@ -7498,10 +7517,16 @@ function attachEmailEvents(){
     document.querySelectorAll("[data-reset-tracking]").forEach(btn=>{
       btn.addEventListener("click", async ()=>{
         const id = btn.dataset.resetTracking;
+        const amtEl = document.getElementById("resyncAmt-"+id), unitEl = document.getElementById("resyncUnit-"+id);
+        const amt = amtEl ? amtEl.value : state.resync.emailAmt;
+        const unit = unitEl ? unitEl.value : state.resync.emailUnit;
+        const days = lookbackDays(amt, unit);
+        if(days==null){ showToast("Enter how far back to go", "close"); return; }
+        state.resync.emailAmt = parseFloat(amt); state.resync.emailUnit = unit; saveState();
         btn.disabled = true;
         btn.textContent = "Resetting…";
-        await window.emailAPI.resetTracking(id);
-        showToast("Running a full re-scan of the last 30 days");
+        await window.emailAPI.resetTracking(id, days);
+        showToast("Re-scanning the last "+amt+" "+unit);
         await syncNow(false);
       });
     });
@@ -7619,7 +7644,11 @@ function openMatchSaleModal(pendingSaleId){
   let candidates = state.items.filter(i=>!i.isPreorder && qtyRemaining(i)>0);
   // Sort the likely match (by product name hint from the email) to the
   // top, so the person isn't hunting through a long list for it.
-  if(sale.productNameHint){
+  if(sale.sku){
+    const sk = normSku(sale.sku);
+    candidates = candidates.slice().sort((a,b)=> (normSku(a.sku)===sk?0:1) - (normSku(b.sku)===sk?0:1));
+  }
+  if(sale.productNameHint && !sale.sku){
     candidates = candidates.slice().sort((a,b)=>{
       const aLikely = namesLikelyMatch(a.name, sale.productNameHint) ? 0 : 1;
       const bLikely = namesLikelyMatch(b.name, sale.productNameHint) ? 0 : 1;
@@ -7786,7 +7815,13 @@ function renderCreateItemFromSaleModal(){
       }]
     };
     state.items.unshift(item);
-    state.pendingSales = state.pendingSales.filter(p=>p.id!==f.pendingSaleId);
+    const pend2 = state.pendingSales.find(p=>p.id===f.pendingSaleId);
+    if(pend2){
+      if(pend2.sku) item.sku = pend2.sku;
+      if(pend2.itemNumber) item.ebayItemIds = [String(pend2.itemNumber)];
+      if(pend2.ebayOrderId||pend2.saleOrderNumber){ item.sales[0].ebayOrderId = pend2.ebayOrderId||pend2.saleOrderNumber; item.sales[0].ebayLineId = pend2.ebayLineId||undefined; }
+    }
+    removePendingSale(f.pendingSaleId, "recorded");
     saveState();
     document.getElementById("modalRoot").innerHTML = "";
     showToast(`${name} created and marked sold`);
@@ -7960,23 +7995,532 @@ function looksLikeGarbageItemName(name){
   return false;
 }
 
+// Parcel numbers are compared without spaces/case ("1550 6130 023 043" and
+// "15506130023043" are the same parcel).
+/* ============================================================
+   EBAY SKU AUTO-SOLD ENGINE
+   Orders come from eBay's Sell API (or a Seller Hub CSV). Each order line
+   carries the listing's Custom label (SKU). A SKU stored on a stock item is
+   a 100% match, so the sale is recorded with no review. A permanent ledger
+   (state.recordedSaleKeys) means an order can never be recorded twice, no
+   matter how many times it is re-synced, re-scanned from email, or
+   deleted/matched by hand.
+   ============================================================ */
+
+function normSku(s){ return (s||"").toString().trim().toUpperCase().replace(/\s+/g,""); }
+function round4(n){ return Math.round(n*10000)/10000; }
+function lookbackDays(amt, unit){
+  const a = parseFloat(amt); if(!isFinite(a) || a<=0) return null;
+  return unit==="hours" ? a/24 : a;
+}
+function lookbackControlHTML(idAmt, idUnit, amt, unit){
+  return `<input type="number" id="${idAmt}" value="${escapeAttr(String(amt))}" min="1" step="1" style="width:74px;height:34px;">
+    <select id="${idUnit}" style="width:auto;height:34px;padding:0 26px 0 10px;">
+      <option value="hours" ${unit==="hours"?"selected":""}>hours</option>
+      <option value="days" ${unit==="days"?"selected":""}>days</option>
+    </select>`;
+}
+function isoLocalFromDate(d){
+  return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function generateSku(item){
+  const words = (item.name||"ITEM").toUpperCase().replace(/[^A-Z0-9 ]/g," ").split(/\s+/).filter(Boolean);
+  const stem = (words.slice(0,2).map(w=>w.slice(0,3)).join("") || "ITM").slice(0,6);
+  const used = new Set(state.items.map(i=>normSku(i.sku)).filter(Boolean));
+  for(let n=0;n<50;n++){
+    const rnd = Math.random().toString(36).replace(/[^a-z0-9]/g,"").slice(2,6).toUpperCase().padEnd(4,"X");
+    const sku = stem+"-"+rnd;
+    if(!used.has(sku)) return sku;
+  }
+  return stem+"-"+Date.now().toString(36).toUpperCase().slice(-5);
+}
+
+function ledger(){ if(!state.recordedSaleKeys || typeof state.recordedSaleKeys!=="object") state.recordedSaleKeys = {}; return state.recordedSaleKeys; }
+function ebayLog(text, orderId){
+  if(!Array.isArray(state.autoSaleLog)) state.autoSaleLog = [];
+  state.autoSaleLog.unshift({ at: new Date().toISOString(), text, orderId: orderId||null });
+  if(state.autoSaleLog.length>150) state.autoSaleLog.length = 150;
+}
+function ebayLineKey(orderId, lineId){ return "ebay:"+orderId+":"+(lineId||"1"); }
+
+// Items whose SKU (or learned eBay item number) matches a sale line, oldest
+// purchase first so the oldest stock is sold first (FIFO).
+function itemsForLine(line){
+  const sku = normSku(line.sku);
+  let found = sku ? state.items.filter(i=>!i.isPreorder && !i.isCancelled && normSku(i.sku)===sku) : [];
+  if(!found.length && line.itemId){
+    found = state.items.filter(i=>!i.isPreorder && !i.isCancelled && Array.isArray(i.ebayItemIds) && i.ebayItemIds.includes(String(line.itemId)));
+  }
+  return found.slice().sort((a,b)=> String(a.purchaseDate||"").localeCompare(String(b.purchaseDate||"")));
+}
+
+function addPendingApiLine(order, line, lineFee, reason){
+  const key = ebayLineKey(order.orderId, line.lineId);
+  if(state.pendingSales.some(p=>p.matchKey===key)) return false;
+  const gross = line.lineTotal!=null ? line.lineTotal : null;
+  state.pendingSales.unshift({
+    id: uid(), matchKey: key, platform: "eBay",
+    netAmount: gross!=null ? round4(gross-lineFee) : null, grossAmount: gross,
+    saleDate: order.created ? isoLocalFromDate(new Date(order.created)) : todayISO(),
+    quantitySold: line.qty, productNameHint: line.title||null,
+    ebayOrderId: order.orderId, ebayLineId: line.lineId||null, sku: line.sku||null, itemNumber: line.itemId||null,
+    buyer: order.buyer||null, reason,
+    apiOrder: { orderId: order.orderId, created: order.created, buyer: order.buyer, fee: lineFee, paymentStatus: "PAID", cancelState: null, source: order.source||"api", lines: [line] }
+  });
+  return true;
+}
+
+function removeAutoSalesForOrder(orderId){
+  let removed = 0;
+  state.items.forEach(it=>{
+    const before = it.sales.length;
+    it.sales = it.sales.filter(s=>s.ebayOrderId!==orderId);
+    removed += before - it.sales.length;
+  });
+  const L = ledger();
+  Object.keys(L).forEach(k=>{ if(k.startsWith("ebay:"+orderId+":")) delete L[k]; });
+  state.pendingSales = state.pendingSales.filter(p=>p.ebayOrderId!==orderId);
+  return removed;
+}
+
+function processEbayOrders(orders, opts){
+  opts = opts || {};
+  const L = ledger();
+  const out = { recorded: 0, pending: 0, cancelled: 0, skipped: 0, old: 0 };
+  const trackFrom = state.ebaySync && state.ebaySync.trackFrom ? new Date(state.ebaySync.trackFrom+"T00:00:00") : null;
+  const list = (orders||[]).slice().sort((a,b)=> new Date(a.created||0) - new Date(b.created||0));
+  list.forEach(order=>{
+    if(!order || !order.orderId) return;
+    const oid = order.orderId;
+    const cancelled = /CANCEL/i.test(order.cancelState||"") && !/NONE|NOT_/i.test(order.cancelState||"") && !/^CANCEL_?REQUESTED$/i.test(order.cancelState||"");
+    if(cancelled){
+      if(L["cancel:"+oid]) { out.skipped++; return; }
+      const had = Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":")) || state.pendingSales.some(p=>p.ebayOrderId===oid);
+      if(had){
+        removeAutoSalesForOrder(oid);
+        ebayLog("Order "+oid+" was cancelled on eBay — the sale was removed and the stock returned.", oid);
+        out.cancelled++;
+      }
+      L["cancel:"+oid] = true;
+      return;
+    }
+    if(L["cancel:"+oid]) { out.skipped++; return; }
+    if(order.paymentStatus && !/^PAID$/i.test(order.paymentStatus)){ out.skipped++; return; }
+    if(trackFrom && order.created && new Date(order.created) < trackFrom){ out.old++; return; }
+    if(L["order:"+oid]==="manual"){ out.skipped++; return; }
+
+    const lines = order.lines||[];
+    const grossAll = lines.reduce((s,l)=>s+(l.lineTotal||0),0);
+    lines.forEach(line=>{
+      const key = ebayLineKey(oid, line.lineId);
+      if(L[key]){ out.skipped++; return; }
+      const lineFee = order.apiOrderFeeIsLine ? (order.fee||0)
+        : (grossAll>0 && line.lineTotal!=null ? (order.fee||0)*line.lineTotal/grossAll : (order.fee||0)/Math.max(lines.length,1));
+      const date = order.created ? isoLocalFromDate(new Date(order.created)) : todayISO();
+      const matches = itemsForLine(line);
+      if(!matches.length){
+        if(addPendingApiLine(order, line, lineFee, line.sku ? "No stock item has the SKU "+line.sku+" yet" : "This listing has no SKU")) out.pending++;
+        return;
+      }
+      // FIFO across batches that share the SKU
+      let need = line.qty, alloc = [];
+      for(const it of matches){
+        if(need<=0) break;
+        const take = Math.min(need, qtyRemaining(it));
+        if(take>0){ alloc.push({it, take}); need -= take; }
+      }
+      const allocated = line.qty - need;
+      if(allocated<=0){
+        if(addPendingApiLine(order, line, lineFee, "SKU matched "+matches[0].name+" but no stock is left")) out.pending++;
+        return;
+      }
+      const unit = line.lineTotal!=null ? line.lineTotal/line.qty : 0;
+      const saleIds = [];
+      alloc.forEach(({it,take})=>{
+        const sid = uid(); saleIds.push({itemId: it.id, saleId: sid});
+        it.sales.push({
+          id: sid, quantitySold: take, salePricePerUnit: round4(unit),
+          fees: round4(lineFee*take/line.qty), platform: "eBay", saleDate: date,
+          ebayOrderId: oid, ebayLineId: line.lineId||null, auto: true, sku: line.sku||null
+        });
+        if(line.itemId){
+          if(!Array.isArray(it.ebayItemIds)) it.ebayItemIds = [];
+          if(!it.ebayItemIds.includes(String(line.itemId))) it.ebayItemIds.push(String(line.itemId));
+        }
+      });
+      L[key] = { sales: saleIds, at: new Date().toISOString() };
+      L["order:"+oid] = L["order:"+oid] || "auto";
+      out.recorded++;
+      ebayLog("Sold "+allocated+" × "+matches[0].name+" for "+fmtMoney(unit*allocated)+(order.buyer?" ("+order.buyer+")":"")+" — order "+oid, oid);
+      if(need>0 && addPendingApiLine(order, Object.assign({}, line, {qty: need, lineId: (line.lineId||"1")+"~rest", lineTotal: line.lineTotal!=null ? round4(unit*need) : null}), lineFee*need/line.qty, "Only "+allocated+" in stock — "+need+" more sold than you have recorded")) out.pending++;
+    });
+    // an email-detected pending sale for this order is now superseded
+    const before = state.pendingSales.length;
+    if(Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":"))){
+      state.pendingSales = state.pendingSales.filter(p=>p.apiOrder || (p.ebayOrderId!==oid && p.saleOrderNumber!==oid));
+    }
+    void before;
+  });
+  return out;
+}
+
+// Re-try detected sales that were waiting on a SKU, after one has been added/learned.
+function resolvePendingSalesBySku(){
+  let n = 0;
+  state.pendingSales.filter(p=>p.apiOrder).forEach(p=>{
+    const line = p.apiOrder.lines[0];
+    if(!itemsForLine(line).length) return;
+    state.pendingSales = state.pendingSales.filter(x=>x.id!==p.id);
+    const r = processEbayOrders([Object.assign({}, p.apiOrder, {apiOrderFeeIsLine:true})]);
+    n += r.recorded;
+  });
+  return n;
+}
+
+// When a sale is matched by hand, remember what we learned so next time is automatic.
+function ebayLearnFromMatch(pending, item){
+  if(!pending || !item) return;
+  if(pending.sku && !item.sku) item.sku = pending.sku;
+  if(pending.itemNumber){
+    if(!Array.isArray(item.ebayItemIds)) item.ebayItemIds = [];
+    if(!item.ebayItemIds.includes(String(pending.itemNumber))) item.ebayItemIds.push(String(pending.itemNumber));
+  }
+}
+// Called when a pending sale leaves the queue for any reason: never let it be re-detected.
+function ledgerMarkPending(p, how){
+  if(!p) return;
+  const L = ledger();
+  if(p.matchKey) L["seen:"+p.matchKey] = how||true;
+  const oid = p.ebayOrderId || p.saleOrderNumber;
+  if(oid && !p.apiOrder) L["order:"+oid] = "manual";
+  if(p.apiOrder && how==="recorded") L[ebayLineKey(p.ebayOrderId, p.ebayLineId)] = L[ebayLineKey(p.ebayOrderId, p.ebayLineId)] || { manual:true, at:new Date().toISOString() };
+}
+function removePendingSale(id, how){
+  const p = state.pendingSales.find(x=>x.id===id);
+  ledgerMarkPending(p, how||"dismissed");
+  state.pendingSales = state.pendingSales.filter(x=>x.id!==id);
+}
+
+// Looks for a pending sale that already matches a recorded sale.
+function pendingLooksRecorded(p){
+  if(p.apiOrder) return false;
+  const net = p.netAmount, d = p.saleDate;
+  if(net==null) return false;
+  return state.items.some(it=>it.sales.some(s=>
+    (s.platform||"")===(p.platform||"") && s.saleDate===d && Math.abs(saleNet(s)-net)<0.01 &&
+    (!p.quantitySold || s.quantitySold===p.quantitySold)));
+}
+
+function dedupePendingSales(){
+  const seen = new Set(); const L = ledger();
+  const before = state.pendingSales.length;
+  state.pendingSales = state.pendingSales.filter(p=>{
+    const oid = p.ebayOrderId || p.saleOrderNumber;
+    const k = p.apiOrder ? p.matchKey : (oid ? "o:"+oid : p.matchKey);
+    if(L["seen:"+p.matchKey] && !p.apiOrder) return false;
+    if(oid && !p.apiOrder && L["order:"+oid]) return false;
+    if(seen.has(k)) return false;
+    seen.add(k); return true;
+  });
+  return before - state.pendingSales.length;
+}
+
+/* ---- eBay CSV (Seller Hub > Orders > Download report) ---- */
+function parseCSVText(text){
+  const rows = []; let row = [], cur = "", q = false;
+  for(let i=0;i<text.length;i++){
+    const c = text[i];
+    if(q){
+      if(c==='"'){ if(text[i+1]==='"'){ cur+='"'; i++; } else q=false; } else cur+=c;
+    } else if(c==='"') q = true;
+    else if(c===","){ row.push(cur); cur=""; }
+    else if(c==="\n"||c==="\r"){ if(c==="\r"&&text[i+1]==="\n") i++; row.push(cur); cur=""; rows.push(row); row=[]; }
+    else cur+=c;
+  }
+  if(cur!==""||row.length){ row.push(cur); rows.push(row); }
+  return rows.filter(r=>r.some(c=>c.trim()!==""));
+}
+function parseEbayDate(s){
+  s = (s||"").trim(); if(!s) return null;
+  let d = new Date(s);
+  if(!isNaN(d)) return d;
+  const m = s.match(/^(\d{1,2})[-\s\/]([A-Za-z]{3})[a-z]*[-\s\/,]*(\d{2,4})/);
+  if(m){ const y = m[3].length===2 ? 2000+parseInt(m[3],10) : parseInt(m[3],10); d = new Date(m[2]+" "+m[1]+", "+y); if(!isNaN(d)) return d; }
+  const n = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if(n){ d = new Date(parseInt(n[3],10), parseInt(n[2],10)-1, parseInt(n[1],10)); if(!isNaN(d)) return d; }
+  return null;
+}
+function parseEbayOrdersCSV(text){
+  const rows = parseCSVText(text);
+  const hi = rows.findIndex(r=>r.some(c=>/^order number$/i.test(c.trim())));
+  if(hi<0) return { error: "Couldn't find an 'Order number' column. Use Seller Hub → Orders → Download report." };
+  const head = rows[hi].map(c=>c.trim().toLowerCase());
+  const col = (...names)=>{ for(const n of names){ const i = head.findIndex(h=>h===n); if(i>=0) return i; } for(const n of names){ const i = head.findIndex(h=>h.includes(n)); if(i>=0) return i; } return -1; };
+  const c = {
+    order: col("order number"), item: col("item number"), title: col("item title"),
+    sku: col("custom label","sku"), qty: col("quantity"), sold: col("sold for","item price"),
+    date: col("sale date","paid on date","paid on"), buyer: col("buyer username","buyer user id"), txn: col("transaction id")
+  };
+  if(c.order<0 || c.qty<0 || c.sold<0) return { error: "That file is missing Order number / Quantity / Sold for columns." };
+  const money = s=>{ const v = parseFloat((s||"").toString().replace(/[^0-9.\-]/g,"")); return isNaN(v) ? null : v; };
+  const byOrder = {};
+  rows.slice(hi+1).forEach(r=>{
+    const oid = (r[c.order]||"").trim(); if(!/\d/.test(oid)) return;
+    const qty = parseInt(r[c.qty],10) || 1; const price = money(r[c.sold]);
+    const itemId = c.item>=0 ? (r[c.item]||"").trim() : "";
+    const txn = c.txn>=0 ? (r[c.txn]||"").trim() : "";
+    const o = byOrder[oid] || (byOrder[oid] = { orderId: oid, created: null, paymentStatus: "PAID", cancelState: null, buyer: c.buyer>=0 ? (r[c.buyer]||"").trim() : null, fee: 0, lines: [], source: "csv" });
+    const d = c.date>=0 ? parseEbayDate(r[c.date]) : null;
+    if(d && !o.created) o.created = d.toISOString();
+    o.lines.push({ lineId: itemId && txn ? itemId+"-"+txn : (itemId || String(o.lines.length+1)), itemId: itemId||null,
+      sku: c.sku>=0 ? ((r[c.sku]||"").trim()||null) : null, title: c.title>=0 ? (r[c.title]||"").trim() : "", qty, lineTotal: price!=null ? round4(price*qty) : null });
+  });
+  return { orders: Object.values(byOrder) };
+}
+
+/* ---- Sync driver ---- */
+let ebayUI = { status: null, busy: false, msg: "", ruDraft: null };
+async function ebayRefreshStatus(){
+  if(!window.marketAPI || !window.marketAPI.sellerStatus) return null;
+  try { ebayUI.status = await window.marketAPI.sellerStatus(); } catch(e){ ebayUI.status = null; }
+  return ebayUI.status;
+}
+async function ebaySyncNow(silent, sinceOverride){
+  if(!window.marketAPI || !window.marketAPI.sellerOrders) return;
+  if(ebayUI.busy) return;
+  const st = ebayUI.status || await ebayRefreshStatus();
+  if(!st || !st.connected) return;
+  if(!state.ebaySync) state.ebaySync = {};
+  ebayUI.busy = true;
+  try {
+    // eBay's order API only reaches ~90 days back, so a full resync is
+    // floored there; the CSV import covers anything older.
+    const floor = new Date(Date.now() - 89*86400000);
+    let since;
+    if(sinceOverride){
+      since = sinceOverride < floor ? floor : sinceOverride;
+    } else {
+      const last = state.ebaySync.lastSync ? new Date(new Date(state.ebaySync.lastSync).getTime() - 2*86400000) : null;
+      const tf = state.ebaySync.trackFrom ? new Date(state.ebaySync.trackFrom+"T00:00:00") : null;
+      since = last || tf || floor;
+      if(since < floor) since = floor;
+    }
+    const res = await window.marketAPI.sellerOrders(since.toISOString());
+    if(!res || !res.ok){
+      state.ebaySync.lastError = (res && res.error) || "Sync failed";
+      if(res && res.code==="noauth"){ ebayUI.status = Object.assign({}, ebayUI.status, {connected:false}); }
+      if(!silent) showToast(state.ebaySync.lastError, "close");
+    } else {
+      state.ebaySync.lastError = null;
+      const r = processEbayOrders(res.orders||[]);
+      resolvePendingSalesBySku();
+      state.ebaySync.lastSync = new Date().toISOString();
+      ebayUI.msg = "Checked "+(res.orders||[]).length+" orders: "+r.recorded+" recorded, "+r.pending+" need a look, "+r.cancelled+" cancelled";
+      if(!silent || r.recorded || r.pending || r.cancelled) showToast(ebayUI.msg);
+    }
+    saveState();
+  } catch(e){
+    state.ebaySync.lastError = e.message || String(e);
+    if(!silent) showToast(state.ebaySync.lastError, "close");
+  } finally {
+    ebayUI.busy = false;
+    if(!isTypingInField()) { if(ui.tab==="sold" || ui.tab==="stock" || ui.tab==="dashboard") render(); }
+  }
+}
+let ebaySyncTimer = null;
+function startEbaySync(){
+  if(ebaySyncTimer) return;
+  setTimeout(()=>{ ebaySyncNow(true); }, 5000);
+  ebaySyncTimer = setInterval(()=>{ ebaySyncNow(true); }, 10*60*1000);
+}
+
+/* ---- Sold tab: eBay Sync sub-tab ---- */
+function ebaySyncContentHTML(){
+  const st = ebayUI.status;
+  const sync = state.ebaySync || {};
+  const L = state.autoSaleLog || [];
+  const noSku = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0 && !i.sku).length;
+  const ru = ebayUI.ruDraft!=null ? ebayUI.ruDraft : (st && st.ruName) || "";
+  return `
+    <div class="card" style="padding:16px;margin-bottom:12px;">
+      <div style="font-weight:700;margin-bottom:6px;">How sales get recorded</div>
+      <div class="hint" style="margin:0 0 4px;">eBay's "you made the sale" emails are picked up automatically on Email Sync and listed under <strong>Detected Sales</strong>, now without duplicates — each order shows once. eBay doesn't put the listing's SKU in those emails, so matching them is still one click each.</div>
+      <div class="hint" style="margin:0;">For hands-off, SKU-certain recording, import the eBay <strong>orders report</strong> below (it includes the Custom label). Put each item's SKU in its eBay listing's Custom label first.</div>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:12px;">
+      <div style="font-weight:700;margin-bottom:6px;">SKUs &amp; CSV import</div>
+      <div class="hint" style="margin:0 0 10px;">${noSku} in-stock item${noSku===1?"":"s"} without a SKU. Items bought in separate batches can share one SKU — the oldest stock sells first. Import Seller Hub → Orders → <em>Download report</em>; sales are matched by SKU and recorded, and anything already done is skipped.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <label class="btn-primary" style="height:36px;display:inline-flex;align-items:center;padding:0 16px;cursor:pointer;">Import eBay orders CSV<input type="file" id="ebCsv" accept=".csv,text/csv" style="display:none;"></label>
+        <button class="btn-small" id="ebGenAll" style="height:36px;">Generate SKUs for items missing one</button>
+        <button class="btn-small" id="ebExportSku" style="height:36px;">${ICONS.download} Export SKU list</button>
+      </div>
+      <div class="field" style="margin-top:12px;max-width:260px;">
+        <label>Only record sales from</label>
+        <input type="date" id="ebTrackFrom" value="${escapeAttr(sync.trackFrom||"")}">
+      </div>
+      <div class="hint" style="margin-top:-4px;">Sales before this date are ignored on import and sync, so sales you've already entered by hand aren't added twice.</div>
+    </div>
+
+    <div class="card" style="padding:16px;margin-bottom:12px;">
+      <div style="font-weight:700;margin-bottom:8px;">Recent activity</div>
+      ${L.length===0 ? `<div class="hint">Nothing recorded automatically yet.</div>` : L.slice(0,40).map(e=>`
+        <div style="padding:6px 0;border-top:1px solid var(--border);font-size:13px;">${escapeHTML(e.text)} <span class="hint" style="margin:0;">${new Date(e.at).toLocaleString("en-GB")}</span></div>`).join("")}
+    </div>
+
+    <details class="card" style="padding:16px;" ${st && st.connected ? "open" : ""}>
+      <summary style="font-weight:700;cursor:pointer;">Advanced: live API connection (optional)</summary>
+      <div class="hint" style="margin:8px 0 10px;">Only needed for fully hands-off recording without CSVs — it reads your orders straight from eBay. Requires eBay developer Production keys and a RuName. If you don't have API access, the CSV import above does the same job by hand.</div>
+      ${!st ? `<div class="hint">Loading…</div>` : !st.hasKeys ? `
+        <div class="hint" style="color:var(--gold);">Add your eBay App ID and Cert ID first (the same ones used for Market Prices).</div>
+      ` : st.connected ? `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <span class="status-chip chip-delivered">Connected</span>
+          <button class="btn-primary" id="ebSyncNow" style="height:36px;padding:0 16px;" ${ebayUI.busy?"disabled":""}>${ebayUI.busy?"Syncing…":"Sync now"}</button>
+          <button class="btn-small" id="ebDisconnect" style="height:36px;">Disconnect</button>
+        </div>
+        <div class="hint" style="margin-top:8px;">${sync.lastSync ? "Last sync "+new Date(sync.lastSync).toLocaleString("en-GB") : "Not synced yet"}${sync.lastError ? ` · <span style="color:var(--red);">${escapeHTML(sync.lastError)}</span>` : ""}</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+          <span class="hint" style="margin:0;">Full resync — go back</span>
+          ${lookbackControlHTML("ebResyncAmt", "ebResyncUnit", state.resync.ebayAmt, state.resync.ebayUnit)}
+          <button class="btn-small" id="ebFullResync" style="height:34px;" ${ebayUI.busy?"disabled":""}>Full resync</button>
+        </div>
+        <div class="hint" style="margin-top:-2px;">Re-reads every order in that window. Already-recorded sales are skipped, so this is safe to run. eBay only keeps about the last 90 days — use the CSV import for older.</div>
+      ` : `
+        <div class="field" style="max-width:420px;">
+          <label>eBay RuName</label>
+          <input type="text" id="ebRuName" value="${escapeAttr(ru)}" placeholder="Your-Name-YourApp-PRD-xxxxxxxx-xxxxxxxx">
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="btn-primary" id="ebConnect" style="height:36px;padding:0 16px;">Connect eBay</button>
+        </div>
+        <div class="hint" style="margin-top:10px;">eBay Developer Portal → your Production keyset → <em>User Tokens</em> → create a RuName (accept/decline URLs can be any https address), paste it above, then Connect.</div>
+        ${sync.lastError ? `<div class="hint" style="color:var(--red);">${escapeHTML(sync.lastError)}</div>` : ""}
+      `}
+    </details>
+    <div style="height:20px;"></div>
+  `;
+}
+
+function attachEbaySyncEvents(){
+  if(!ebayUI.status) ebayRefreshStatus().then(()=>{ if(ui.tab==="sold" && soldUI.subTab==="ebay" && !isTypingInField()) renderView(); });
+  const $ = id=>document.getElementById(id);
+  const ruEl = $("ebRuName");
+  if(ruEl) ruEl.addEventListener("input", e=>{ ebayUI.ruDraft = e.target.value; });
+  if($("ebConnect")) $("ebConnect").addEventListener("click", async ()=>{
+    const ru = ($("ebRuName").value||"").trim();
+    if(!ru){ showToast("Paste your RuName first", "close"); return; }
+    await window.marketAPI.sellerSaveRuName(ru);
+    const res = await window.marketAPI.sellerConnect();
+    if(res && res.ok){
+      if(!state.ebaySync) state.ebaySync = {};
+      if(!state.ebaySync.trackFrom) state.ebaySync.trackFrom = todayISO();
+      saveState(); await ebayRefreshStatus(); showToast("eBay connected"); renderView();
+    } else showToast((res && res.error) || "Couldn't connect to eBay", "close");
+  });
+  if($("ebDisconnect")) $("ebDisconnect").addEventListener("click", async ()=>{
+    await window.marketAPI.sellerDisconnect(); await ebayRefreshStatus(); renderView();
+  });
+  if($("ebSyncNow")) $("ebSyncNow").addEventListener("click", ()=>{ ebaySyncNow(false).then(()=>renderView()); });
+  if($("ebFullResync")) $("ebFullResync").addEventListener("click", ()=>{
+    const amt = ($("ebResyncAmt")||{}).value, unit = ($("ebResyncUnit")||{}).value || "days";
+    const days = lookbackDays(amt, unit);
+    if(days==null){ showToast("Enter how far back to go", "close"); return; }
+    state.resync.ebayAmt = parseFloat(amt); state.resync.ebayUnit = unit; saveState();
+    const since = new Date(Date.now() - days*86400000);
+    ebaySyncNow(false, since).then(()=>renderView());
+  });
+  if($("ebTrackFrom")) $("ebTrackFrom").addEventListener("change", e=>{
+    if(!state.ebaySync) state.ebaySync = {};
+    state.ebaySync.trackFrom = e.target.value || null; saveState(); showToast("Saved");
+  });
+  if($("ebGenAll")) $("ebGenAll").addEventListener("click", ()=>{
+    let n = 0;
+    state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0 && !i.sku).forEach(i=>{ i.sku = generateSku(i); n++; });
+    saveState(); showToast(n+" SKU"+(n===1?"":"s")+" generated"); renderView();
+  });
+  if($("ebExportSku")) $("ebExportSku").addEventListener("click", ()=>{
+    downloadCSV("restock-skus-"+todayISO()+".csv", ["SKU (Custom label)","Item","Left in stock"],
+      state.items.filter(i=>i.sku).map(i=>[i.sku, i.name, qtyRemaining(i)]));
+  });
+  if($("ebCsv")) $("ebCsv").addEventListener("change", e=>{
+    const f = e.target.files[0]; if(!f) return;
+    const rd = new FileReader();
+    rd.onload = ()=>{
+      const p = parseEbayOrdersCSV(String(rd.result||""));
+      if(p.error){ showToast(p.error, "close"); return; }
+      const r = processEbayOrders(p.orders);
+      resolvePendingSalesBySku();
+      saveState();
+      showToast(r.recorded+" recorded, "+r.pending+" need a look, "+r.skipped+" already done");
+      renderView();
+    };
+    rd.readAsText(f); e.target.value = "";
+  });
+}
+
+/* ---- Item detail: SKU card ---- */
+function skuCardHTML(item){
+  return `
+    <div class="card" style="padding:14px 16px;margin-bottom:14px;">
+      <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">eBay SKU</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input type="text" id="skuInput" value="${escapeAttr(item.sku||"")}" placeholder="Paste into your eBay listing's Custom label" style="flex:1;min-width:200px;">
+        <button class="btn-small" id="skuGenBtn" style="height:36px;">Generate</button>
+        <button class="btn-small" id="skuCopyBtn" style="height:36px;">Copy</button>
+      </div>
+      <div class="hint" style="margin:6px 0 0;">When a listing with this SKU sells, the sale is recorded automatically.</div>
+    </div>`;
+}
+function attachSkuEvents(item){
+  const inp = document.getElementById("skuInput"); if(!inp) return;
+  const commit = ()=>{
+    const v = inp.value.trim();
+    if((item.sku||"")===v) return;
+    item.sku = v || undefined;
+    const n = v ? resolvePendingSalesBySku() : 0;
+    saveState();
+    showToast(n ? "SKU saved — "+n+" waiting sale"+(n===1?"":"s")+" recorded" : "SKU saved");
+    if(n) render();
+  };
+  inp.addEventListener("change", commit);
+  document.getElementById("skuGenBtn").addEventListener("click", ()=>{ inp.value = generateSku(item); commit(); });
+  document.getElementById("skuCopyBtn").addEventListener("click", ()=>{
+    if(inp.value) navigator.clipboard.writeText(inp.value).then(()=>showToast("Copied"));
+  });
+}
+
+function normTrack(t){ return (t||"").toString().replace(/\s+/g,"").toUpperCase(); }
+
 function mergeSyncResults(results){
   let addedCount = 0;
   let cancelledCount = 0;
+  // Oldest email first, whatever order the mailbox returned them in, so an
+  // order always moves forward through its life (confirmed -> shipped ->
+  // delivered/cancelled). A full re-scan used to be able to apply a
+  // cancellation before the confirmation it belonged to.
+  results = (results||[]).slice().sort((a,b)=> new Date(a.date||0) - new Date(b.date||0));
   results.forEach(r=>{
     if(r.status==="sold"){
-      const saleKey = "sale:"+(r.fromEmail||"")+"|"+r.date+"|"+(r.netAmount||r.grossAmount||0);
-      if(!state.pendingSales.find(p=>p.matchKey===saleKey)){
-        state.pendingSales.unshift({
-          id: uid(), matchKey: saleKey, platform: r.platform,
-          netAmount: r.netAmount!=null ? r.netAmount : r.grossAmount,
-          grossAmount: r.grossAmount, fromEmail: r.fromEmail||null,
-          saleDate: (r.date||new Date().toISOString()).slice(0,10),
-          quantitySold: r.quantitySold || null,
-          saleOrderNumber: r.saleOrderNumber || null,
-          productNameHint: r.productNameHint || null
-        });
-      }
+      const L = ledger();
+      const oid = r.ebayOrderId || r.saleOrderNumber || null;
+      const saleKey = oid ? "sale:order:"+oid : "sale:"+(r.fromEmail||"")+"|"+r.date+"|"+(r.netAmount||r.grossAmount||0);
+      // Already recorded, already dismissed, or already waiting? Never queue it again.
+      if(oid && (L["order:"+oid] || Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":")))) return;
+      if(L["seen:"+saleKey]) return;
+      if(state.pendingSales.some(p=>p.matchKey===saleKey || (oid && (p.ebayOrderId===oid || p.saleOrderNumber===oid)))) return;
+      state.pendingSales.unshift({
+        id: uid(), matchKey: saleKey, platform: r.platform,
+        netAmount: r.netAmount!=null ? r.netAmount : r.grossAmount,
+        grossAmount: r.grossAmount, fromEmail: r.fromEmail||null,
+        saleDate: (r.soldDate || r.date || new Date().toISOString()).slice(0,10),
+        quantitySold: r.quantitySold || null,
+        saleOrderNumber: r.saleOrderNumber || null, ebayOrderId: r.ebayOrderId || null,
+        buyer: r.buyer || null, itemNumber: r.itemId || null,
+        productNameHint: r.productNameHint || null,
+        reason: "From an email — connect eBay sync to have these recorded automatically"
+      });
       return;
     }
 
@@ -8131,10 +8675,17 @@ function mergeSyncResults(results){
       // match doesn't need any of the ambiguity safeguards that
       // retailer-based guessing does.
       if(r.trackingNumber){
-        const trackingCandidates = state.pendingOrders.filter(p=>
-          p.trackingNumber===r.trackingNumber && (p.toEmail||null)===(r.toEmail||null)
-        );
+        // A parcel number is unique to one parcel, so no 'sent to' check:
+        // a carrier emails the address it has on file (e.g. your Gmail)
+        // while the retailer's own emails may arrive through a Hide My
+        // Email / alias address — requiring them to be equal meant DPD
+        // updates never linked back to the order.
+        const trackingCandidates = state.pendingOrders.filter(p=> p.trackingNumber && normTrack(p.trackingNumber)===normTrack(r.trackingNumber));
         if(trackingCandidates.length===1) existing = trackingCandidates[0];
+        else if(trackingCandidates.length>1){
+          const same = trackingCandidates.filter(p=>(p.toEmail||null)===(r.toEmail||null));
+          if(same.length===1) existing = same[0];
+        }
       }
     }
     if(!existing && r.status!=="confirmed" && !r.orderNumber){
@@ -8148,15 +8699,30 @@ function mergeSyncResults(results){
       // stage yet, within a 60-day window — so an ambiguous case with
       // multiple recent orders from the same retailer is left alone
       // rather than risking merging two unrelated orders.
-      const candidates = state.pendingOrders.filter(p=>{
+      const retailerPool = state.pendingOrders.filter(p=>{
         const a = p.retailer.toLowerCase(), b = r.retailer.toLowerCase();
         return (a===b || a.includes(b) || b.includes(a)) &&
-          (p.toEmail||null)===(r.toEmail||null) &&
           statusRank(p.status) <= statusRank(r.status) &&
           Math.abs(new Date(r.date) - new Date(p.orderDate)) < 60*86400000;
       });
+      const candidates = retailerPool.filter(p=>(p.toEmail||null)===(r.toEmail||null));
       if(candidates.length===1) existing = candidates[0];
+      else if(r.isCarrier){
+        // Carrier emails go to the address the carrier has on file, which
+        // is often not the alias the order was placed under. Fall back to
+        // the retailer alone — but only ever to ONE still-open order, never
+        // a guess between several.
+        const open = (candidates.length ? candidates : retailerPool).filter(p=>p.status!=="delivered" && p.status!=="cancelled");
+        if(open.length===1) existing = open[0];
+      }
     }
+
+    // A parcel notification from a carrier (DPD, Evri, ...) carries no order
+    // details of its own. If it cannot be tied to a tracked order, creating
+    // a blank "order" from it (no items, no price) only clutters the list
+    // and, for a delivery notice, would add an empty stock item — so it is
+    // skipped and will link up on a later sync once the order is known.
+    if(!existing && r.isCarrier && !r.orderNumber) return;
 
     // Pokémon Center preorder confirmations get pulled out of the regular
     // Orders flow entirely and turned straight into a PKC Orders entry,
@@ -8266,6 +8832,12 @@ function mergeSyncResults(results){
         if(r.carrier) existing.carrier = r.carrier;
         if(r.trackingNumber) existing.trackingNumber = r.trackingNumber;
         if(r.pickupCode) existing.pickupCode = r.pickupCode;
+        if(r.collectStore) existing.collectStore = r.collectStore;
+        if(r.collectBy){ existing.collectBy = r.collectBy; existing.collectByTime = r.collectByTime||null; }
+        if(r.lineItems && r.lineItems.length && r.discount && existing.lineItems && existing.lineItems.length){
+          // the collection email shows the real amount paid after a discount
+          existing.lineItems = r.lineItems; applyParsedPrice(existing, r);
+        }
         if(r.deliveryAddress && !existing.deliveryAddress) existing.deliveryAddress = r.deliveryAddress;
         if(r.recipientName && !existing.recipientName) existing.recipientName = r.recipientName;
         if(r.lineItems && r.lineItems.length && (!existing.lineItems || !existing.lineItems.length || existing.lineItems.every(li=>looksLikeGarbageItemName(li.name)))) existing.lineItems = r.lineItems;
@@ -8275,6 +8847,7 @@ function mergeSyncResults(results){
           orderDate:(r.date||new Date().toISOString()).slice(0,10),
           expectedDelivery:r.expectedDelivery, expectedDeliveryTime:r.expectedDeliveryTime||null,
           carrier:r.carrier||null, trackingNumber:r.trackingNumber||null, pickupCode:r.pickupCode||null,
+          collectStore:r.collectStore||null, collectBy:r.collectBy||null, collectByTime:r.collectByTime||null,
           toEmail:r.toEmail||null, deliveryAddress:r.deliveryAddress||null, recipientName:r.recipientName||null, lineItems:r.lineItems||[],
           orderNumber:r.orderNumber, status:r.status, addedToStockId:null, isPKCPreorder:false
         });
@@ -9253,6 +9826,8 @@ function bootApp(){
   render();
   initUpdater();
   refreshAccountInfo(); // loads email account status regardless of active tab, so auto-sync can start
+  if(dedupePendingSales()) saveState();
+  ebayRefreshStatus().then(()=>startEbaySync());
   if(state.__pkcBackfillCount){
     const n = state.__pkcBackfillCount;
     delete state.__pkcBackfillCount;

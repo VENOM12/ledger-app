@@ -20,7 +20,12 @@ contextBridge.exposeInMainWorld('marketAPI', {
   getConfig: () => ipcRenderer.invoke('market:getConfig'),
   saveConfig: (cfg) => ipcRenderer.invoke('market:saveConfig', cfg),
   clearConfig: () => ipcRenderer.invoke('market:clearConfig'),
-  lookup: (query) => ipcRenderer.invoke('market:lookup', { query })
+  lookup: (query) => ipcRenderer.invoke('market:lookup', { query }),
+  sellerStatus: () => ipcRenderer.invoke('ebaySeller:status'),
+  sellerSaveRuName: (ruName) => ipcRenderer.invoke('ebaySeller:saveRuName', { ruName }),
+  sellerConnect: () => ipcRenderer.invoke('ebaySeller:connect'),
+  sellerDisconnect: () => ipcRenderer.invoke('ebaySeller:disconnect'),
+  sellerOrders: (since) => ipcRenderer.invoke('ebaySeller:orders', { since })
 });
 
 contextBridge.exposeInMainWorld('emailAPI', {
@@ -28,7 +33,7 @@ contextBridge.exposeInMainWorld('emailAPI', {
   addAccount: (config) => ipcRenderer.invoke('email:addAccount', config),
   updateAccountCatchAll: (id, catchAllDomains) => ipcRenderer.invoke('email:updateAccountCatchAll', { id, catchAllDomains }),
   removeAccount: (id) => ipcRenderer.invoke('email:removeAccount', { id }),
-  resetTracking: (id) => ipcRenderer.invoke('email:resetTracking', { id }),
+  resetTracking: (id, days) => ipcRenderer.invoke('email:resetTracking', { id, days }),
   sync: (opts) => ipcRenderer.invoke('email:sync', opts)
 });
 

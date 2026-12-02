@@ -400,7 +400,7 @@ ipcMain.handle('email:removeAccount', (evt, { id }) => {
 // merge logic itself (matching by order number for orders, and by
 // sender+date+amount for sales) is what actually prevents duplicates, not
 // the "already seen" tracking this clears.
-ipcMain.handle('email:resetTracking', (evt, { id }) => {
+ipcMain.handle('email:resetTracking', (evt, { id, days }) => {
   // Widened from 48 hours — that defeats the actual purpose of this
   // button, which exists specifically so a detection/extraction fix can
   // reach an order that was already processed and marked seen *before*
@@ -409,8 +409,12 @@ ipcMain.handle('email:resetTracking', (evt, { id }) => {
   // re-fetched under a 48-hour window no matter how many fixes ship —
   // confirmed directly against a real case where this was exactly the
   // problem.
-  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-  const ok = patchAccountById(id, { processedMessageIds: [], lastSyncISO: thirtyDaysAgo });
+  // Caller can choose how far back to look (in days; fractions allowed for
+  // an hours-based window). Clamped to a sane range and defaulting to the
+  // original 30 days when not supplied.
+  const d = (typeof days === 'number' && isFinite(days) && days > 0) ? Math.min(days, 3650) : 30;
+  const sinceISO = new Date(Date.now() - d * 24 * 60 * 60 * 1000).toISOString();
+  const ok = patchAccountById(id, { processedMessageIds: [], lastSyncISO: sinceISO });
   return { ok };
 });
 
@@ -430,7 +434,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const results = [];
   const expenseResults = [];
   const newlySeenIds = [];
-  const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received)/i;
+  const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
 
   try {
     await client.connect();
@@ -979,6 +983,176 @@ ipcMain.handle('market:lookup', async (evt, { query }) => {
   return marketLookup(String(query).trim());
 });
 
+
+/* =========================================================
+   eBay seller sync (Sell Fulfillment API)
+   Reads the seller's own paid orders. Each order line carries the
+   seller's custom label (SKU), which is what lets a sale be tied to the
+   exact stock item with certainty instead of guessing from a title.
+   Needs the same developer keys as Market Prices plus a one-time
+   "sign in with eBay" (OAuth) using the seller's RuName.
+   ========================================================= */
+const EBAY_SELL_SCOPE = 'https://api.ebay.com/oauth/api_scope/sell.fulfillment.readonly';
+function sellerPath() { return path.join(app.getPath('userData'), 'ebay-seller.json'); }
+function loadSeller() {
+  try {
+    const d = JSON.parse(fs.readFileSync(sellerPath(), 'utf-8'));
+    if (d.encRefresh && safeStorage.isEncryptionAvailable()) d.refreshToken = safeStorage.decryptString(Buffer.from(d.encRefresh, 'base64'));
+    return d;
+  } catch (e) { return null; }
+}
+function saveSeller(d) {
+  const out = { ruName: d.ruName || '', connectedAt: d.connectedAt || null };
+  if (d.refreshToken) {
+    if (safeStorage.isEncryptionAvailable()) out.encRefresh = safeStorage.encryptString(d.refreshToken).toString('base64');
+    else out.refreshToken = d.refreshToken;
+  }
+  fs.writeFileSync(sellerPath(), JSON.stringify(out), 'utf-8');
+}
+let sellerAccess = null; // { token, expires }
+
+async function sellerTokenRequest(cfg, params) {
+  const res = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Authorization': 'Basic ' + Buffer.from(`${cfg.appId}:${cfg.certId}`).toString('base64')
+    },
+    body: new URLSearchParams(params).toString()
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.access_token) {
+    const err = new Error(json.error_description || json.error || `eBay sign-in failed (${res.status})`);
+    err.code = json.error === 'invalid_grant' ? 'noauth' : (json.error || String(res.status));
+    throw err;
+  }
+  return json;
+}
+
+async function sellerAccessToken() {
+  const cfg = loadMarketConfig();
+  const s = loadSeller();
+  if (!cfg || !cfg.appId || !cfg.certId) throw Object.assign(new Error('Add your eBay App ID and Cert ID first (Market Prices settings).'), { code: 'nokeys' });
+  if (!s || !s.refreshToken) throw Object.assign(new Error('Not connected to eBay yet.'), { code: 'noauth' });
+  if (sellerAccess && sellerAccess.expires > Date.now() + 60000) return sellerAccess.token;
+  const j = await sellerTokenRequest(cfg, { grant_type: 'refresh_token', refresh_token: s.refreshToken, scope: EBAY_SELL_SCOPE });
+  sellerAccess = { token: j.access_token, expires: Date.now() + (j.expires_in || 7200) * 1000 };
+  return sellerAccess.token;
+}
+
+// One eBay order -> the small, flat shape the renderer works with. Money
+// fields come back as strings ("198.88"). lineItemCost is unit price x
+// quantity (eBay's own definition), i.e. the line total.
+function normEbayOrder(o) {
+  const money = x => (x && x.value != null && isFinite(parseFloat(x.value))) ? parseFloat(x.value) : null;
+  const lines = (o.lineItems || []).map(li => ({
+    lineId: li.lineItemId || null,
+    itemId: li.legacyItemId || null,
+    sku: ((li.sku || '') + '').trim() || null,
+    title: li.title || '',
+    qty: parseInt(li.quantity, 10) || 1,
+    lineTotal: money(li.lineItemCost)
+  }));
+  return {
+    orderId: o.orderId,
+    created: o.creationDate || null,
+    modified: o.lastModifiedDate || null,
+    paymentStatus: o.orderPaymentStatus || null,
+    cancelState: (o.cancelStatus && o.cancelStatus.cancelState) || null,
+    buyer: (o.buyer && o.buyer.username) || null,
+    fee: money(o.totalMarketplaceFee) || 0,
+    lines,
+    source: 'api'
+  };
+}
+
+async function fetchSellerOrders(sinceISO) {
+  const token = await sellerAccessToken();
+  const out = [];
+  const limit = 200;
+  let offset = 0;
+  for (let page = 0; page < 25; page++) {
+    const filter = `lastmodifieddate:[${sinceISO}..]`;
+    const url = `https://api.ebay.com/sell/fulfillment/v1/order?filter=${encodeURIComponent(filter)}&limit=${limit}&offset=${offset}`;
+    const res = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' } });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 401) { sellerAccess = null; throw Object.assign(new Error('eBay rejected the saved sign-in — press Connect eBay again.'), { code: 'noauth' }); }
+    if (res.status === 403) throw Object.assign(new Error('eBay denied access to your orders — reconnect and accept the permission.'), { code: 'noauth' });
+    if (!res.ok) {
+      const e0 = json.errors && json.errors[0];
+      throw new Error((e0 && (e0.longMessage || e0.message)) || `eBay request failed (${res.status})`);
+    }
+    (json.orders || []).forEach(o => { if (o && o.orderId) out.push(normEbayOrder(o)); });
+    offset += limit;
+    if (!json.orders || json.orders.length < limit || offset >= (json.total || 0)) break;
+  }
+  return out;
+}
+
+// Opens eBay's own consent page in a small window. eBay redirects to the
+// seller's "accepted URL" with ?code=...; that redirect is caught here
+// before it loads, so the accepted URL never needs to be a real page.
+function ebaySellerConnect(parent) {
+  return new Promise(resolve => {
+    const cfg = loadMarketConfig();
+    const s = loadSeller() || {};
+    if (!cfg || !cfg.appId || !cfg.certId) return resolve({ ok: false, error: 'Add your eBay App ID and Cert ID first (Market Prices settings).' });
+    if (!s.ruName) return resolve({ ok: false, error: 'Enter your eBay RuName first.' });
+    const authUrl = `https://auth.ebay.com/oauth2/authorize?client_id=${encodeURIComponent(cfg.appId)}&response_type=code&redirect_uri=${encodeURIComponent(s.ruName)}&scope=${encodeURIComponent(EBAY_SELL_SCOPE)}`;
+    const win = new BrowserWindow({
+      width: 540, height: 760, parent: parent || undefined, modal: !!parent, title: 'Connect eBay', autoHideMenuBar: true,
+      webPreferences: { partition: 'persist:ebay-auth', nodeIntegration: false, contextIsolation: true }
+    });
+    let done = false;
+    const finish = r => { if (done) return; done = true; try { win.destroy(); } catch (e) { /* already gone */ } resolve(r); };
+    const exchange = async code => {
+      try {
+        const j = await sellerTokenRequest(cfg, { grant_type: 'authorization_code', code, redirect_uri: s.ruName });
+        if (!j.refresh_token) throw new Error('eBay did not return a long-lived sign-in.');
+        saveSeller({ ruName: s.ruName, refreshToken: j.refresh_token, connectedAt: new Date().toISOString() });
+        sellerAccess = { token: j.access_token, expires: Date.now() + (j.expires_in || 7200) * 1000 };
+        finish({ ok: true });
+      } catch (err) { finish({ ok: false, error: err.message }); }
+    };
+    const inspect = (evt, url) => {
+      let u; try { u = new URL(url); } catch (e) { return; }
+      const code = u.searchParams.get('code');
+      if (code && (/^v\^1/.test(code) || code.length > 40)) { if (evt && evt.preventDefault) evt.preventDefault(); exchange(code); return; }
+      if (u.searchParams.get('error') === 'access_denied') { if (evt && evt.preventDefault) evt.preventDefault(); finish({ ok: false, error: 'eBay sign-in was declined.' }); }
+    };
+    win.webContents.on('will-redirect', inspect);
+    win.webContents.on('will-navigate', inspect);
+    win.webContents.on('did-navigate', (e, url) => inspect(null, url));
+    win.on('closed', () => finish({ ok: false, error: 'Sign-in window closed.', cancelled: true }));
+    win.loadURL(authUrl).catch(() => { /* a blocked redirect surfaces as a load error — handled above */ });
+  });
+}
+
+ipcMain.handle('ebaySeller:status', () => {
+  const cfg = loadMarketConfig();
+  const s = loadSeller();
+  return { hasKeys: !!(cfg && cfg.appId && cfg.certId), ruName: (s && s.ruName) || '', connected: !!(s && s.refreshToken), connectedAt: (s && s.connectedAt) || null };
+});
+ipcMain.handle('ebaySeller:saveRuName', (evt, { ruName }) => {
+  try {
+    const s = loadSeller() || {};
+    const next = (ruName || '').trim();
+    // A different RuName means any earlier sign-in belongs to the old one.
+    saveSeller({ ruName: next, refreshToken: next === s.ruName ? s.refreshToken : null, connectedAt: next === s.ruName ? s.connectedAt : null });
+    if (next !== s.ruName) sellerAccess = null;
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('ebaySeller:connect', async () => ebaySellerConnect(mainWindow));
+ipcMain.handle('ebaySeller:disconnect', () => {
+  try { const s = loadSeller() || {}; saveSeller({ ruName: s.ruName || '' }); sellerAccess = null; return { ok: true }; }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('ebaySeller:orders', async (evt, { since }) => {
+  try { return { ok: true, orders: await fetchSellerOrders(since) }; }
+  catch (e) { return { ok: false, error: e.message, code: e.code || null }; }
+});
+
 ipcMain.handle('taxRecords:saveManualEntry', (evt, { category, dateISO, title, lines }) => {
   try {
     const year = (dateISO || '').slice(0, 4) || String(new Date().getFullYear());
@@ -1206,10 +1380,34 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   const stripProgressTracker = s => (s || '').replace(/processing\s+processing\s+shipped\s+out\s+for\s+delivery\s+delivered/gi, ' ').replace(/\bprocessing\s+shipped\s+out\s+for\s+delivery\s+delivered\b/gi, ' ');
   bodyText = stripProgressTracker(bodyText);
 
+  // Carrier senders (DPD, Evri, ...) — worked out up here because the status
+  // rules below treat them differently from a retailer's own emails.
+  const carrierDomains = /\b(fedex|ups|dhl|usps|royalmail|evri|yodel|hermes|dpd|parcelforce|tnt|gls)\b/i;
+  const isCarrierSender = carrierDomains.test(fromEmail || '') || carrierDomains.test(fromName || '');
+
+  // Sentences that merely TALK ABOUT a later stage must not be read as that
+  // stage. Confirmed against a real DPD "We're expecting your Smyths Toys
+  // parcel" email, whose boilerplate says "we'll take a photo of it ... as
+  // proof it has been delivered" and "we'll be in touch when we have it and
+  // it's out for delivery" — it was being filed as DELIVERED. Only these
+  // exact conditional phrasings are removed; a real "has been delivered"
+  // sentence elsewhere in an email is untouched.
+  bodyText = bodyText
+    .replace(/\b(?:as\s+)?proof\s+(?:that\s+)?(?:it|your\s+(?:parcel|order|package)|the\s+(?:parcel|order|package))\s+(?:has\s+been|was|is)\s+delivered/gi, ' ')
+    .replace(/\b(?:when|once|as\s+soon\s+as|until|after)\s+(?:we\s+have\s+it\s+and\s+)?(?:it['\u2019]?s|it\s+is|your\s+(?:parcel|order|package)\s+is|it\s+has\s+been)\s+(?:out\s+for\s+delivery|delivered)/gi, ' ');
+
   const hay = (subject + '\n' + bodyText).toLowerCase();
 
+  // A sale is only ever an eBay "You made the sale" style notice. eBay also
+  // sends payout / funds-available / payment notices that used to match the
+  // broad sale wording below and were each logged as another SALE — a
+  // payout email for £120 became a phantom £120 sale. Those are ignored
+  // outright now. Other platforms keep the broader wording.
+  const isEbaySender = /ebay\./i.test(fromEmail || '') || /ebay/i.test(fromName || '');
+  const ebaySaleSubject = /you made the sale|\bitem sold\b|your items? (?:has |have )?sold|you['\u2019]?ve sold|\byou sold\b|\bsold!/i.test(subject);
+  if (isEbaySender && !ebaySaleSubject && /\b(?:payouts?|funds|you['\u2019]?ve been paid|payment (?:received|sent)|paid out)\b/i.test(subject)) return null;
   let status = null;
-  if (/(you sold|item sold|has sold|your listing sold|congratulations.*sold|payment received|you.ve been paid|payout (of|is|available)|funds available)/i.test(hay)) status = 'sold';
+  if (isEbaySender ? ebaySaleSubject : /(you sold|item sold|has sold|your listing sold|congratulations.*sold|payment received|you.ve been paid|payout (of|is|available)|funds available)/i.test(hay)) status = 'sold';
   // A cancellation email shares the exact same "Order Details / Order
   // Summary" template as a normal confirmation — without checking for
   // this first, a real cancellation was being misclassified as a brand
@@ -1217,7 +1415,18 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // duplicate order instead of actually cancelling anything. Checked
   // early, ahead of the broad 'confirmed' pattern, since this is a
   // definitive terminal state.
-  else if (/(?:order|item)s?\s+(?:has|have)\s+been\s+cancell?ed|will\s+be\s+cancell?ed/i.test(hay)) status = 'cancelled';
+  // Definitive wording only ("has been cancelled", "Order cancelled: X", a
+  // subject saying cancelled). The softer "will be cancelled" is conditional
+  // policy text in click-and-collect emails ("Uncollected orders will be
+  // cancelled", "if you do not collect... it will be cancelled") — confirmed
+  // against a real Smyths Ready-for-Collection email that was being filed as
+  // CANCELLED because of it. So that wording only counts when the email is not
+  // a ready-to-collect notice and the sentence is not an "if ..." condition.
+  else if (
+    /(?:order|item)s?\s+(?:[A-Z0-9-]{5,20}\s+)?(?:(?:has|have|had)\s+(?:now\s+)?been|was|were|is|are)\s+cancell?ed|\b(?:it|they)\s+(?:has|have)\s+been\s+cancell?ed|order\s+cancell?ed\s*:|we['\u2019]?ve\s+cancell?ed\s+your|we\s+have\s+cancell?ed\s+your/i.test(hay) ||
+    (/\bcancell?ed\b/i.test(subject) && !/\b(?:if|will|unless|how\s+to|request)\b/i.test(subject)) ||
+    (!/ready (?:to|for) collect|ready for pick ?up/i.test(hay) && /will\s+be\s+cancell?ed/i.test(hay) && !/\b(?:if|unless|should|when|once)\b[^.]{0,200}will\s+be\s+cancell?ed/i.test(hay))
+  ) status = 'cancelled';
   // Account-level suspension/hold notices cascade to cancel every pending
   // (non-delivered) order under that account — a real example explicitly
   // said "all pending orders and subscriptions have been cancelled." The
@@ -1249,11 +1458,17 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // order's real stage, and real Argos footer boilerplate about returns
   // says "...or it was delivered by a supplier," neither of which are
   // actual delivery notifications.
-  else if (/(?:has been delivered|package was delivered|parcel was delivered|package has arrived|item has arrived|you.ve collected|collected your (?:order|items)|delivered your [^.]{0,60}parcel)/i.test(hay)) status = 'delivered';
+  else if (/(?:has been delivered|package was delivered|parcel was delivered|package has arrived|item has arrived|you.ve collected|collected your (?:order|items)|delivered your [^.]{0,60}parcel|we['\u2019]?ve delivered your|(?:order|items?|parcel)\s+(?:has|have)\s+been\s+collected|(?:thanks?|thank you)\s+for\s+collecting|successfully\s+collected)/i.test(hay)) status = 'delivered';
   // Click-and-collect "ready to pick up" is its own distinct step — the
   // item isn't moving toward the person, they need to go get it, which is
   // a different action than waiting for a courier.
   else if (/ready (?:to|for) collect|ready for pick ?up/i.test(hay)) status = 'ready_for_collection';
+  // Carrier notifications ("We're expecting your X parcel", "We've got your
+  // parcel") mean the retailer has handed the parcel over — i.e. shipped.
+  else if (isCarrierSender && /(?:we['\u2019]?re|we\s+are)\s+(?:expecting|waiting\s+for)\s+your\b|we['\u2019]?ll\s+(?:be\s+in\s+touch|let\s+you\s+know)\s+when\s+we\s+have\s+it|(?:we['\u2019]?ve|we\s+have)\s+(?:got|received)\s+your\b[^.]{0,60}parcel|\b(?:has|have)\s+your\s+parcel/i.test(hay) && !/delivering\s+your|will\s+be\s+delivered\s+today|delivery\s+window/i.test(hay)) status = 'shipped';
+  // Carrier "today" wording (DPD/Evri/etc.) — only trusted from a carrier
+  // sender, since retailers' tracker widgets contain these words as labels.
+  else if (isCarrierSender && /out\s+for\s+delivery|due\s+today|(?:delivered|delivering)\s+(?:to\s+you\s+)?today|will\s+be\s+delivered\s+today|your\s+(?:driver|courier)\b|stops?\s+away|delivery\s+window|on\s+(?:its|it['\u2019]?s)\s+way\s+(?:to\s+you\s+)?today/i.test(hay)) status = 'out_for_delivery';
   // Same tracker-widget issue as delivered above — Amazon's confirmation
   // emails include a static "Out for delivery" stage label regardless of
   // the order's real status, so this needs fuller phrasing to trigger.
@@ -1265,7 +1480,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // pattern already fixed once for delivered/out_for_delivery above.
   // Excluding that specific future-tense construction while still
   // catching genuine shipped notifications.
-  else if (/shipped|on its way|tracking number|has shipped|getting a shipment|being prepared to ship/.test(hay) && !/will\s+be\s+shipped|will\s+ship\b|be\s+shipped\s+after|ready\s+to\s+be\s+shipped|to\s+be\s+shipped|(?:once|when|until|as\s+soon\s+as)\s+(?:it|your\s+order|the\s+order|your\s+items?)\s+(?:has|have|is|are)\s+(?:been\s+)?(?:shipped|dispatched)/i.test(hay)) status = 'shipped';
+  else if ((/shipped|on its way|tracking number|has shipped|getting a shipment|being prepared to ship|we['\u2019]?ve\s+(?:dispatched|despatched)|\b(?:dispatched|despatched)\s+(?:today|your)|\bdispatch(?:ed)?\s+(?:confirmation|notification)\s*:/.test(hay) || (/\b(?:dispatched|despatched)\b/i.test(subject) && !/\b(?:will|once|when|if)\b/i.test(subject)) || (/(?:^|[.!]\s+)(?:your\s+)?(?:order|items?|parcel)[^.]{0,60}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText) && !/(?:until|once|when|if|before)\b[^.]{0,120}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText))) && !/will\s+be\s+shipped|will\s+ship\b|be\s+shipped\s+after|ready\s+to\s+be\s+shipped|to\s+be\s+shipped|(?:once|when|until|as\s+soon\s+as)\s+(?:it|your\s+order|the\s+order|your\s+items?)\s+(?:has|have|is|are)\s+(?:been\s+)?(?:shipped|dispatched)/i.test(hay)) status = 'shipped';
   // Real order confirmations often say "Thanks for your order" rather than
   // the "Thank you for your order" this used to require exactly.
   else if (/order confirmation|thanks?\s*(?:you\s*)?for\s*(?:your\s+(?:order|purchase)|placing\s+(?:your|an)\s+order|shopping)|order received|we.ve received your order|your order has been placed|order summary|order details|processing\s+(?:your\s+)?order|currently\s+processing\s+your\s+order|pre-?order\s+(?:is\s+confirmed|has\s+been\s+(?:confirmed|received))/i.test(hay)) status = 'confirmed';
@@ -1305,8 +1520,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // details section. Only overrides when the sender is a domain
   // actually known to be a carrier, so this never touches a normal
   // retailer's own confirmation/shipping emails.
-  const carrierDomains = /\b(fedex|ups|dhl|usps|royalmail|evri|yodel|hermes|dpd|parcelforce|tnt|gls)\b/i;
-  if (carrierDomains.test(fromEmail) || carrierDomains.test(fromName || '')) {
+  if (isCarrierSender) {
     const carrierFromMatch = bodyText.match(/\bFrom\s+([A-Z][A-Za-z0-9&' .-]{1,40}?)\s+(?:VIA\s|STREET\s|ST\s|ROAD\s|RD\s|AVENUE\s|AVE\s|DRIVE\s|DR\s|LANE\s|LN\s|BLVD\s|\d)/);
     // Evri in particular frequently has no "From [name] [address]"
     // section at all — instead the retailer shows up in the subject as
@@ -1329,6 +1543,10 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // (never a brand word itself) so it can't misfire on retailers who
   // legitimately have a word like "Shop" baked into their own name.
   retailer = retailer.replace(/\s+(?:Online\s+Store|Online\s+Shop|UK\s+Store|US\s+Store)\s*$/i, '').trim();
+  // One canonical name per retailer so a carrier's version of the name
+  // ("Smyths Toys") and the retailer's own ("Smyths Toys Superstores", or a
+  // Hide My Email relay address) always match each other.
+  if (/^smyths\b/i.test(retailer) || (!isCarrierSender && /smyths/i.test(fromEmail || ''))) retailer = 'Smyths Toys';
 
   if (status === 'sold') {
     // eBay's real "item sold" email just says "Sold: £64.70" — confirmed
@@ -1342,7 +1560,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     const netMatch =
       bodyText.match(/(?:you.ll (?:get|receive)|net (?:amount|proceeds|payout)|payout(?: amount)?|total earnings|you (?:earned|made)|\bsold)\s*:?[\s\S]{0,20}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i);
     const grossMatch = bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/);
-    const netAmount = netMatch ? parseFloat(netMatch[1].replace(',', '')) : null;
+    const soldLabel = bodyText.match(/\bSold\s*:\s*[£$€]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/);
+    const netAmount = soldLabel ? parseFloat(soldLabel[1].replace(/,/g, '')) : (netMatch ? parseFloat(netMatch[1].replace(',', '')) : null);
     const grossAmount = grossMatch ? parseFloat(grossMatch[1].replace(',', '')) : null;
 
     const platform = /ebay/i.test(fromEmail) || /ebay/i.test(fromName) ? 'eBay' : retailer;
@@ -1350,8 +1569,17 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     const qtyMatch = bodyText.match(/quantity sold\s*:?[\s\S]{0,10}?(\d{1,3})/i);
     const quantitySold = qtyMatch ? parseInt(qtyMatch[1], 10) : null;
 
-    const orderNumMatch = bodyText.match(/\border\s*:?[\s\S]{0,10}?([A-Z0-9-]{6,25})/i);
-    const saleOrderNumber = orderNumMatch ? orderNumMatch[1] : null;
+    // eBay order ids are always NN-NNNNN-NNNNN. The old loose pattern could
+    // latch onto unrelated text after the word "order", giving the same
+    // sale different ids (or none) from one email to the next.
+    const ebayOrderIdMatch = bodyText.match(/\b(\d{2}-\d{5}-\d{5})\b/);
+    const orderNumMatch = ebayOrderIdMatch ? null : bodyText.match(/\border\s*:?[\s\S]{0,10}?([A-Z0-9-]{6,25})/i);
+    const saleOrderNumber = ebayOrderIdMatch ? ebayOrderIdMatch[1] : (isEbaySender ? null : (orderNumMatch ? orderNumMatch[1] : null));
+    const buyerMatch = bodyText.match(/\bBuyer\s*:\s*([A-Za-z0-9._*-]{2,40})/);
+    const itemIdMatch = bodyText.match(/\bItem\s*(?:number|ID|no\.?)\s*:?\s*(\d{10,14})\b/i) || bodyText.match(/ebay\.[a-z.]+\/itm\/(?:[^\/\s]+\/)?(\d{10,14})/i);
+    const dateSoldMatch = bodyText.match(/Date sold\s*:\s*(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})/i);
+    let soldDate = null;
+    if (dateSoldMatch) { const dd = new Date(dateSoldMatch[1]); if (!isNaN(dd)) soldDate = localISO(dd); }
 
     // eBay's subject line is literally "You made the sale for <product>..."
     // — the most reliable source of the product name for this platform,
@@ -1359,7 +1587,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     const productMatch = subject.match(/(?:sale for|sold)\s*:?\s*(.+)/i);
     const productNameHint = productMatch ? productMatch[1].replace(/\.{2,}\s*$/, '').trim() : null;
 
-    return { status, platform, netAmount, grossAmount, quantitySold, saleOrderNumber, productNameHint, subject, date, fromEmail };
+    return { status, platform, netAmount, grossAmount, quantitySold, saleOrderNumber, productNameHint, subject, date, fromEmail,
+      ebayOrderId: ebayOrderIdMatch ? ebayOrderIdMatch[1] : null, buyer: buyerMatch ? buyerMatch[1] : null, itemId: itemIdMatch ? itemIdMatch[1] : null, soldDate };
   }
 
   if (status === 'account_suspended') {
@@ -1408,7 +1637,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     inclDeliveryMatch ||
     bodyText.match(/total\s+charged\s+to[\s\S]{0,40}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
     bodyText.match(/total\s+paid[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
-    bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)(?!\s*tax)[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
+    bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)(?!\s*tax)(?!\s*(?:discount|saving|saved|reduction))[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
     bodyText.match(/order\s+total(?!\s*includes)[\s\S]{0,30}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
     // Currency-code-before-number ("GBP 759.99") — confirmed against a
     // real Microsoft order using this format throughout with no £/$/€
@@ -1448,7 +1677,9 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     // one. Falls back to the subject ("...your order 6775891650") and
     // the tracking link (/order/tracking/6775891650/...).
     bodyText.match(/\*?\s*Order\s+Number\s*\*?\s*:?\s*\n+\s*\*?\s*([A-Z0-9-]{5,20})\b/i) ||
+    bodyText.match(/order\s+cancell?ed\s*:\s*([A-Z0-9-]{5,20})\b/i) ||
     subject.match(/\byour order\s+#?\s*(\d{6,15})\b/i) ||
+    subject.match(/\border\s+(?:number\s+)?#?\s*([A-Z]{2,3}\d{6,12})\b/i) ||
     bodyText.match(/argos\.co\.uk\/order\/tracking\/(\d{6,15})/i) ||
     subject.match(/#\s?([A-Z0-9-]{5,20})/);
   const orderNumber = orderNumMatch ? orderNumMatch[1] : null;
@@ -1509,6 +1740,18 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       }
     }
   }
+  if (!expectedDelivery) {
+    // Smyths: "Expected delivery: On or before Monday, 07 Dec." (no year)
+    const exp = bodyText.match(/expected\s+delivery\s*:?\s*(?:on\s+or\s+before\s+|by\s+|on\s+)?(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?/i);
+    if (exp) {
+      const ey = new Date(date).getFullYear() || new Date().getFullYear();
+      let d = new Date(`${exp[2]} ${exp[1]}, ${exp[3] || ey}`);
+      if (!isNaN(d)) {
+        if (!exp[3] && d.getMonth() < new Date(date).getMonth() - 6) d.setFullYear(d.getFullYear() + 1);
+        expectedDelivery = localISO(d);
+      }
+    }
+  }
   const timeMatch = bodyText.match(/\b(?:by|before|between)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm))(?:\s*(?:and|-|to)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)))?/i);
   const expectedDeliveryTime = timeMatch ? (timeMatch[2] ? `${timeMatch[1]}\u2013${timeMatch[2]}` : timeMatch[1]) : null;
 
@@ -1516,9 +1759,14 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   const carrierMatch = bodyText.match(/\b(UPS|USPS|FedEx|DHL|Royal Mail|Evri|Hermes|Yodel|DPD|Canada Post|Australia Post|Amazon Logistics|OnTrac|Purolator|An Post|Parcelforce)\b/i);
   const carrier = carrierMatch ? carrierMatch[1] : null;
   const trackingMatch = bodyText.match(/(?:tracking\s*(?:number|#|no\.?|id)|track(?:ing)? your (?:package|order|shipment))[:\s]*([A-Z0-9]{8,35})/i);
-  const trackingNumber = trackingMatch ? trackingMatch[1] : null;
+  // Carrier numbers are often printed in spaced groups ("1550 6130 023 043"),
+  // which the plain alphanumeric pattern above cannot read. Stored without
+  // spaces so every later email about the same parcel matches it exactly.
+  const trackingSpaced = bodyText.match(/(?:tracking\s*(?:number|#|no\.?|id)|\bparcel(?:\s+(?:number|no\.?|ref(?:erence)?))?)\s*[:#]\s*(\d(?:\s?\d){9,19})\b/i);
+  const trackingNumber = trackingSpaced ? trackingSpaced[1].replace(/\s+/g, '') : (trackingMatch ? trackingMatch[1] : null);
 
   const result = { status, retailer, price, orderNumber, expectedDelivery, expectedDeliveryTime, carrier, trackingNumber, subject, date, fromEmail };
+  if (isCarrierSender) result.isCarrier = true;
   // The delivery charge, when it could be read straight out of the totals
   // stack above — the app records it separately so it can be spread into
   // each item's stock cost, since 'price' is the full amount charged.
@@ -1531,6 +1779,22 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   if (status === 'ready_for_collection') {
     const codeMatch = bodyText.match(/\bcode\s*:?[\s\S]{0,10}?(\d{3,8})/i);
     result.pickupCode = codeMatch ? codeMatch[1] : null;
+    // Smyths: "Collect by: 21:00 Friday, 4 Dec  Store: Edinburgh  Collector:"
+    const cb = bodyText.match(/collect(?:ion)?\s+by\s*:?\s*(\d{1,2}:\d{2})\s+(?:[A-Za-z]+,?\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})/i);
+    if (cb) {
+      const ey = new Date(date).getFullYear() || new Date().getFullYear();
+      let d = new Date(`${cb[3]} ${cb[2]}, ${ey}`);
+      if (!isNaN(d)) {
+        if (d.getMonth() < new Date(date).getMonth() - 6) d.setFullYear(d.getFullYear() + 1);
+        result.collectBy = localISO(d);
+        result.collectByTime = cb[1];
+        // The deadline is the date that matters for a collection order.
+        result.expectedDelivery = result.collectBy;
+        result.expectedDeliveryTime = 'by ' + cb[1];
+      }
+    }
+    const st = bodyText.match(/\bStore\s*:\s*([A-Za-z][A-Za-z' .-]{1,38}?)\s+(?:Collector|Order|Opening|Store)\b/);
+    if (st) result.collectStore = st[1].trim();
   }
 
   // These used to be extracted only for Pokémon Center preorders, but the
@@ -1929,6 +2193,30 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       lineItems.push({ name, quantity: qty, price: parseFloat(sim[3].replace(',', '')) });
     }
   }
+  // "Items Qty Price <name> Ref: 259351 3 £89.97" — Smyths confirmation and
+  // ready-to-collect layout (confirmed against both). The price column is
+  // the LINE total (3 x £29.99 = £89.97); checked against the Subtotal so a
+  // retailer that shows unit prices in this layout still reads correctly.
+  if (lineItems.length === 0) {
+    const seg = (bodyText.match(/\bQty\s+Price\s+([\s\S]*?)(?:\bSub-?total\b|\bTotal\b|$)/i) || [])[1];
+    if (seg) {
+      const refRe = /(\S.*?)\s+Ref(?:erence)?:?\s*([A-Za-z0-9-]{3,16})\s+(\d{1,3})\s+[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/g;
+      const rows = []; let rm;
+      while ((rm = refRe.exec(seg)) !== null && rows.length < 20) {
+        rows.push({ name: rm[1].trim().replace(/\s{2,}/g, ' '), quantity: parseInt(rm[3], 10) || 1, shown: parseFloat(rm[4].replace(',', '')) });
+      }
+      if (rows.length) {
+        const subM = bodyText.match(/sub\s*-?total\s*:?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
+        const sub = subM ? parseFloat(subM[1].replace(',', '')) : null;
+        const asLine = rows.reduce((a, r) => a + r.shown, 0);
+        const asUnit = rows.reduce((a, r) => a + r.quantity * r.shown, 0);
+        const unitMode = sub != null && Math.abs(asUnit - sub) < 0.011 && Math.abs(asLine - sub) >= 0.011;
+        rows.forEach(r => lineItems.push({ name: r.name, quantity: r.quantity, price: unitMode ? r.shown : (r.quantity ? r.shown / r.quantity : r.shown) }));
+        const dl = bodyText.match(/\bDelivery\s*:\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
+        if (dl && !result.postage) { const pv = parseFloat(dl[1].replace(',', '')); if (pv > 0) result.postage = pv; }
+      }
+    }
+  }
   // Product name on its own line, then (after optional code/size lines)
   // "Qty: N", then the price on its own line — confirmed against real
   // Fenwick confirmation and dispatch emails. Only tried when nothing
@@ -1981,6 +2269,24 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     result.deliveryAddress = addr;
   }
   result.lineItems = lineItems;
+  // An order-level discount ("Total discount: £19.99") is not shown against
+  // any single line, so line prices would overstate what was really paid
+  // (3 x £19.99 = £59.97 listed, £39.98 charged). Scaled down proportionally
+  // — but only when the numbers reconcile exactly (lines - discount + postage
+  // = total), so an unrelated "discount" mention can never distort prices.
+  if (lineItems.length && result.price != null) {
+    const dm = bodyText.match(/total\s+discount\s*:?\s*-?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
+    if (dm) {
+      const disc = parseFloat(dm[1].replace(',', ''));
+      const linesSum = lineItems.reduce((a, li) => a + (li.quantity || 1) * (li.price || 0), 0);
+      const postageAmt = result.postage || 0;
+      if (disc > 0 && linesSum > 0 && Math.abs(linesSum - disc + postageAmt - result.price) < 0.02) {
+        const f = (linesSum - disc) / linesSum;
+        lineItems.forEach(li => { li.price = Math.round(li.price * f * 10000) / 10000; });
+        result.discount = disc;
+      }
+    }
+  }
   // No currency-symbol-based total pattern matched anything — confirmed
   // directly against a real email (Amazon's plain-text order
   // confirmation) that uses "35.99 GBP" throughout with no £/$/€ symbol
