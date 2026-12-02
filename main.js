@@ -525,29 +525,54 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       }
       const uidsToInspect = new Set([...baseUids, ...forceProcess]);
 
+      // ---- Pass 1: from the cheap envelope headers, pick the messages worth
+      // reading in full (order-related subject, not already seen). ----
+      const targets = [];
       for (const uid of uidsToInspect) {
         let envelope = envBySeq.has(uid) ? envBySeq.get(uid) : undefined;
         if (envelope === undefined) {
           try { const m = await client.fetchOne(uid, { envelope: true }); envelope = (m && m.envelope) || null; } catch (e) { continue; }
         }
         if (!envelope) continue;
-
-        // Cheapest possible skip: the envelope alone tells us the message's
-        // stable, globally-unique Message-ID — no need to fetch and parse
-        // the full body again for something we've already seen.
         const messageId = envelope.messageId || null;
         if (messageId && seenMessageIds.has(messageId)) continue;
-
         const subject = envelope.subject || '';
-        const subjectMatches = KEYWORDS.test(subject);
-        if (!subjectMatches && !forceProcess.has(uid)) continue;
+        if (!KEYWORDS.test(subject) && !forceProcess.has(uid)) continue;
+        targets.push({ seq: uid, messageId, subject, envDate: envelope.date || null });
+      }
 
-        let full;
-        try { full = await client.fetchOne(uid, { source: true }); } catch (e) { continue; }
-        if (!full || !full.source) continue;
+      // ---- Pass 2: fetch the FULL source of every target with streamed
+      // batch fetches, not one request per message. Gmail throttles a rapid
+      // burst of individual body fetches — after a dozen or so it starts
+      // refusing, which silently capped a re-scan at ~13 orders regardless of
+      // how many were actually in the inbox. Streamed batches avoid that; the
+      // batch size also keeps each IMAP command a sane length. ----
+      const sourceBySeq = new Map();
+      const targetSeqs = targets.map(t => t.seq);
+      for (let i = 0; i < targetSeqs.length; i += 200) {
+        const chunk = targetSeqs.slice(i, i + 200);
+        try {
+          for await (const msg of client.fetch(chunk.join(','), { source: true })) {
+            if (msg.source) sourceBySeq.set(msg.seq, msg.source);
+          }
+        } catch (e) {
+          // Streamed fetch failed for this batch — the per-message fallback
+          // below still retrieves anything the batch didn't return.
+        }
+      }
+
+      // ---- Pass 3: parse and classify each target. ----
+      for (const t of targets) {
+        const messageId = t.messageId;
+        const subject = t.subject;
+        let source = sourceBySeq.get(t.seq);
+        if (!source) {
+          try { const m = await client.fetchOne(t.seq, { source: true }); source = m && m.source; } catch (e) { continue; }
+        }
+        if (!source) continue;
 
         let parsed;
-        try { parsed = await simpleParser(full.source); } catch (e) { continue; }
+        try { parsed = await simpleParser(source); } catch (e) { continue; }
 
         const fromAddr = (parsed.from && parsed.from.value && parsed.from.value[0]) || {};
         const fromEmail = (fromAddr.address || '').toLowerCase();
@@ -587,13 +612,13 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           const amtMatch = bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
                             bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/);
           const amount = amtMatch ? parseFloat(amtMatch[1].replace(',', '')) : null;
-          const expenseDate = (parsed.date || envelope.date || new Date()).toISOString();
+          const expenseDate = (parsed.date || t.envDate || new Date()).toISOString();
           expenseResults.push({
             amount, tag: matchedRule.tag, description: subject,
             date: expenseDate,
             fromEmail
           });
-          saveEmailToTaxRecords('Expenses', expenseDate, matchedRule.tag, subject, full.source);
+          saveEmailToTaxRecords('Expenses', expenseDate, matchedRule.tag, subject, source);
           if (messageId) newlySeenIds.push(messageId); // successfully handled as an expense
           continue;
         }
@@ -611,12 +636,12 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           fromName: fromAddr.name || '',
           fromEmail: fromAddr.address || '',
           toEmail: toAddr.address || '',
-          date: (parsed.date || envelope.date || new Date()).toISOString()
+          date: (parsed.date || t.envDate || new Date()).toISOString()
         });
         if (classified) {
           classified.messageId = messageId || null;
           results.push(classified);
-          saveEmailToTaxRecords('Orders', classified.date, classified.retailer, subject, full.source);
+          saveEmailToTaxRecords('Orders', classified.date, classified.retailer, subject, source);
           if (messageId) newlySeenIds.push(messageId); // successfully classified — a definitive outcome
         }
         // If classification returned null, deliberately NOT marking this
