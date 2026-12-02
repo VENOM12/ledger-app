@@ -456,7 +456,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const newlySeenIds = [];
   // Diagnostic counters, declared at function scope so they survive past the
   // inner mailbox-lock block where the window/target counts are computed.
-  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0 };
   const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
 
   try {
@@ -573,6 +573,9 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       diag.envFetched = envBySeq.size;
       diag.targets = targets.length;
       let sourcedCount = 0;
+      // Fate-tracking for Smyths emails specifically, to see exactly where a
+      // Smyths order confirmation is lost between fetched and classified.
+      let smySeen = 0, smyPromo = 0, smyNull = 0, smyOk = 0;
 
       // ---- Pass 3: parse and classify each target. ----
       for (const t of targets) {
@@ -616,6 +619,9 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         // just truthy fixes this.
         const bodyText = (parsed.text && parsed.text.toString().trim().length > 0) ? parsed.text.toString() : stripHtmlToText(parsed.html || '');
 
+        const isSmyths = /smyths/i.test(subject) || /smyths/i.test(fromAddr.name || '') || /smyths/i.test(bodyText.slice(0, 600));
+        if (isSmyths) smySeen++;
+
         // Expense-rule match takes priority over everything else — these
         // are never orders, only expenses, regardless of what the email
         // text itself might otherwise look like. Skips the promotional
@@ -638,6 +644,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         }
 
         if (blockPromotions && looksPromotional(subject, bodyText, parsed.headers)) {
+          if (isSmyths) smyPromo++;
           if (messageId) newlySeenIds.push(messageId); // deliberately filtered as promotional — a definitive outcome
           continue;
         }
@@ -653,10 +660,13 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           date: (parsed.date || t.envDate || new Date()).toISOString()
         });
         if (classified) {
+          if (isSmyths) smyOk++;
           classified.messageId = messageId || null;
           results.push(classified);
           saveEmailToTaxRecords('Orders', classified.date, classified.retailer, subject, source);
           if (messageId) newlySeenIds.push(messageId); // successfully classified — a definitive outcome
+        } else if (isSmyths) {
+          smyNull++;
         }
         // If classification returned null, deliberately NOT marking this
         // seen — an email that doesn't match anything today stays
@@ -668,6 +678,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         // never get a second chance at the same email.
       }
       diag.sourced = sourcedCount;
+      diag.smySeen = smySeen; diag.smyPromo = smyPromo; diag.smyNull = smyNull; diag.smyOk = smyOk;
     } finally {
       lock.release();
     }
@@ -707,7 +718,7 @@ ipcMain.handle('email:sync', async (evt, { blockPromotions, excludedSenders, exp
   const allResults = [];
   const allExpenseResults = [];
   const accountErrors = [];
-  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0 };
 
   for (const acc of accounts) {
     const outcome = await syncOneAccount(acc, { blockPromotions, excludeList, rules });
