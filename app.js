@@ -8662,7 +8662,14 @@ function mergeSyncResults(results){
     // still not a perfect guarantee, but a real reduction, and this path
     // should be rare now that order-number extraction handles every
     // wording tested against real emails so far.
-    const key = r.orderNumber ? ("num:"+r.orderNumber) : ("guess:"+r.retailer.toLowerCase()+"|"+(r.price||0)+"|"+(r.date||"").slice(0,10));
+    // When no order number could be extracted, the fallback key used to be
+    // retailer+price+date alone — which collapsed every same-price, same-day
+    // order from one retailer into a SINGLE entry, silently hiding all but
+    // one of them (e.g. a batch of identical £89.97 Smyths orders showing as
+    // just one row). Each order is placed under its own unique delivery
+    // address / alias, so folding that in keeps genuinely separate orders
+    // apart while staying stable across re-scans (same alias every time).
+    const key = r.orderNumber ? ("num:"+r.orderNumber) : ("guess:"+r.retailer.toLowerCase()+"|"+(r.price||0)+"|"+(r.date||"").slice(0,10)+"|"+((r.toEmail||r.recipientName||"")).toLowerCase());
     // Orders the user turned into an expense stay gone on later re-scans.
     if(state.orderExpenseKeys.includes(key)) return;
     let existing = state.pendingOrders.find(p=>p.matchKey===key);
@@ -8743,7 +8750,7 @@ function mergeSyncResults(results){
     // a blank "order" from it (no items, no price) only clutters the list
     // and, for a delivery notice, would add an empty stock item — so it is
     // skipped and will link up on a later sync once the order is known.
-    if(!existing && r.isCarrier && !r.orderNumber) return;
+    if(!existing && r.isCarrier) return;
 
     // Pokémon Center preorder confirmations get pulled out of the regular
     // Orders flow entirely and turned straight into a PKC Orders entry,

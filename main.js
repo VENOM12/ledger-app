@@ -1454,7 +1454,11 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
 
   // Carrier senders (DPD, Evri, ...) — worked out up here because the status
   // rules below treat them differently from a retailer's own emails.
-  const carrierDomains = /\b(fedex|ups|dhl|usps|royalmail|evri|yodel|hermes|dpd|parcelforce|tnt|gls)\b/i;
+  // Vinted is sold separately and explicitly not tracked in this app — its
+  // "sold"/"you got paid" emails were otherwise logged as phantom sales.
+  if (/\bvinted\b/i.test(fromEmail || '') || /\bvinted\b/i.test(fromName || '')) return null;
+
+  const carrierDomains = /\b(fedex|ups|dhl|usps|royal\s?mail|evri|yodel|hermes|dpd|parcelforce|tnt|gls|in\s?post)\b/i;
   const isCarrierSender = carrierDomains.test(fromEmail || '') || carrierDomains.test(fromName || '');
 
   // Sentences that merely TALK ABOUT a later stage must not be read as that
