@@ -7916,7 +7916,7 @@ async function syncNow(silent){
       refreshSettingsIfOpen();
       return;
     }
-    const { addedCount, cancelledCount } = mergeSyncResults(res.results);
+    const { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged } = mergeSyncResults(res.results);
     const newExpenseCount = mergeExpenseResults(res.expenseResults || []);
     state.emailLastSync = new Date().toISOString();
     saveState();
@@ -7927,19 +7927,18 @@ async function syncNow(silent){
     if(!isTypingInField()) renderView();
     refreshSettingsIfOpen();
     const totalFound = res.results.length + (res.expenseResults ? res.expenseResults.length : 0);
-    if(res.diag){
-      const d = res.diag;
-      // Diagnostic breakdown so a sync that finds fewer orders than expected
-      // can be pinned to the exact stage it thins out at.
-      console.log(`[sync] window(in date range)=${d.windowSize}, envelopes fetched=${d.envFetched}, order-like targets=${d.targets}, classified=${d.classified}, expenses=${d.expenses}`);
-      if(!silent) showToast(`Scan: ${d.windowSize} in range → ${d.targets} order-like → ${d.classified} classified`, "check");
-    }
+    const d = res.diag || {};
+    console.log(`[sync] window=${d.windowSize} envelopes=${d.envFetched} targets=${d.targets} classified=${d.classified} | confirmations=${cfTotal} noOrderNumber=${cfNoNum} created=${cfCreated} mergedIntoExisting=${cfMerged} cancelled=${cancelledCount}`);
     if(!silent || totalFound>0){
       const extras = [];
       if(addedCount) extras.push(`${addedCount} added to stock`);
       if(cancelledCount) extras.push(`${cancelledCount} order${cancelledCount===1?"":"s"} cancelled`);
       if(newExpenseCount) extras.push(`${newExpenseCount} expense${newExpenseCount===1?"":"s"} tracked`);
-      showToast(`Synced in ${elapsedSec}s — ${totalFound} email(s) found${extras.length ? `, ${extras.join(", ")}` : ""}`, cancelledCount ? "close" : "check");
+      // One persistent toast carrying the full diagnostic chain, so a sync
+      // that under-counts can be pinned to the exact stage without the number
+      // being overwritten by a second toast.
+      const diagLine = res.diag ? ` · scan ${d.windowSize}→${d.targets}→${d.classified} · ${cfTotal} confs (${cfNoNum} no#, ${cfCreated} new, ${cfMerged} merged)` : "";
+      showToast(`Synced ${elapsedSec}s — ${totalFound} found${extras.length ? `, ${extras.join(", ")}` : ""}${diagLine}`, cancelledCount ? "close" : "check");
     }
   }catch(e){
     emailUI.syncing = false;
@@ -8523,6 +8522,11 @@ function normTrack(t){ return (t||"").toString().replace(/\s+/g,"").toUpperCase(
 function mergeSyncResults(results){
   let addedCount = 0;
   let cancelledCount = 0;
+  // Diagnostic counters: how many incoming confirmations there were, how many
+  // lacked an extractable order number (those are the ones at risk of folding
+  // together), and how many actually became new orders vs merged into one
+  // that already existed.
+  let cfTotal = 0, cfNoNum = 0, cfCreated = 0, cfMerged = 0;
   // Oldest email first, whatever order the mailbox returned them in, so an
   // order always moves forward through its life (confirmed -> shipped ->
   // delivered/cancelled). A full re-scan used to be able to apply a
@@ -8779,6 +8783,9 @@ function mergeSyncResults(results){
     }
 
     if(r.status==="confirmed"){
+      cfTotal++;
+      if(!r.orderNumber) cfNoNum++;
+      if(!existing) cfCreated++; else cfMerged++;
       if(!existing){
         state.pendingOrders.unshift({
           id: uid(), matchKey:key, retailer:r.retailer, price:r.price, postage:r.postage||0, fromEmail:r.fromEmail||null,
@@ -8951,7 +8958,7 @@ function mergeSyncResults(results){
       }
     }
   });
-  return { addedCount, cancelledCount };
+  return { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged };
 }
 
 function statusRank(status){
