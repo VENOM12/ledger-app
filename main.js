@@ -669,7 +669,8 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       patchAccountById(acc.id, { lastSyncISO: new Date().toISOString() });
     }
 
-    return { ok: true, results, expenseResults, accountId: acc.id };
+    return { ok: true, results, expenseResults, accountId: acc.id,
+      diag: { windowSize: baseUids.length, envFetched: envBySeq.size, targets: targets.length, classified: results.length, expenses: expenseResults.length } };
   } catch (err) {
     try { await client.logout(); } catch (e) { /* ignore */ }
     return { ok: false, error: humanizeImapError(err), accountId: acc.id };
@@ -690,12 +691,14 @@ ipcMain.handle('email:sync', async (evt, { blockPromotions, excludedSenders, exp
   const allResults = [];
   const allExpenseResults = [];
   const accountErrors = [];
+  const diag = { windowSize: 0, envFetched: 0, targets: 0, classified: 0, expenses: 0 };
 
   for (const acc of accounts) {
     const outcome = await syncOneAccount(acc, { blockPromotions, excludeList, rules });
     if (outcome.ok) {
       allResults.push(...outcome.results);
       allExpenseResults.push(...outcome.expenseResults);
+      if (outcome.diag) for (const k of Object.keys(diag)) diag[k] += (outcome.diag[k] || 0);
     } else {
       // One account having trouble (wrong password now, server down,
       // etc.) shouldn't stop the others from syncing — collected and
@@ -712,7 +715,7 @@ ipcMain.handle('email:sync', async (evt, { blockPromotions, excludedSenders, exp
     return { ok: false, error: accountErrors[0].error, accountErrors };
   }
 
-  return { ok: true, results: allResults, expenseResults: allExpenseResults, accountErrors };
+  return { ok: true, results: allResults, expenseResults: allExpenseResults, accountErrors, diag };
 });
 
 // Renders an HTML invoice to a real PDF using Electron's own built-in

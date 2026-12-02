@@ -7927,6 +7927,13 @@ async function syncNow(silent){
     if(!isTypingInField()) renderView();
     refreshSettingsIfOpen();
     const totalFound = res.results.length + (res.expenseResults ? res.expenseResults.length : 0);
+    if(res.diag){
+      const d = res.diag;
+      // Diagnostic breakdown so a sync that finds fewer orders than expected
+      // can be pinned to the exact stage it thins out at.
+      console.log(`[sync] window(in date range)=${d.windowSize}, envelopes fetched=${d.envFetched}, order-like targets=${d.targets}, classified=${d.classified}, expenses=${d.expenses}`);
+      if(!silent) showToast(`Scan: ${d.windowSize} in range → ${d.targets} order-like → ${d.classified} classified`, "check");
+    }
     if(!silent || totalFound>0){
       const extras = [];
       if(addedCount) extras.push(`${addedCount} added to stock`);
