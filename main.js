@@ -513,17 +513,23 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       // search({since}) returns the most recent messages, which sit in a
       // contiguous block at the top of the mailbox, so a single range fetch
       // from the lowest matched sequence number to the end covers them all.
+      // Fetch envelopes in small batches, same reasoning as the body fetch:
+      // a single giant envelope fetch over the whole window was being
+      // truncated by Gmail, so a chunk of messages never got an envelope and
+      // were silently skipped before they could be shortlisted — which is why
+      // only ~35 of ~60 Smyths emails were reaching the classifier. Batching
+      // guarantees every message in the window gets its header read.
       const envBySeq = new Map();
-      if (baseUids.length) {
-        let minSeq = baseUids[0];
-        for (const u of baseUids) if (u < minSeq) minSeq = u;
+      const allWindowSeqs = [...new Set([...baseUids, ...forceProcess])];
+      for (let i = 0; i < allWindowSeqs.length; i += 50) {
+        const chunk = allWindowSeqs.slice(i, i + 50);
         try {
-          for await (const msg of client.fetch(`${minSeq}:*`, { envelope: true })) {
+          for await (const msg of client.fetch(chunk.join(','), { envelope: true })) {
             envBySeq.set(msg.seq, msg.envelope || null);
           }
         } catch (e) {
-          // Bulk fetch unsupported/failed — the per-message fallback inside
-          // the loop still fetches each envelope individually.
+          // Batch failed — the per-message fallback inside the loop still
+          // fetches each envelope individually.
         }
       }
       const uidsToInspect = new Set([...baseUids, ...forceProcess]);
