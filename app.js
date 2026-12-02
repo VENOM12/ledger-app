@@ -7410,7 +7410,11 @@ function emailConnectedHTML(){
           <span class="track"></span>
         </label>
       </div>
-      <div class="hint" style="margin:0 0 6px;">Blocked senders — emails from these addresses or domains are skipped entirely:</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 6px;">
+        <div class="hint" style="margin:0;">Blocked senders — emails from these addresses or domains are skipped entirely:${state.emailFilters.excludedSenders.length ? ` <strong style="color:var(--text);">(${state.emailFilters.excludedSenders.length})</strong>` : ""}</div>
+        ${state.emailFilters.excludedSenders.length ? `<button class="btn-small" id="clearExclusionsBtn" style="flex-shrink:0;border-color:var(--red);color:var(--red);">Unblock all</button>` : ""}
+      </div>
+      <div class="hint" style="margin:0 0 8px;color:var(--gold);">Note: a Smyths "Block this sender" blocks that one order's unique forwarding address — it won't block future Smyths orders, but it does hide that order. If orders are missing, Unblock all and run a Full Re-scan.</div>
       <div class="chip-list" id="exclusionChips">
         ${state.emailFilters.excludedSenders.length===0 ? `<span class="hint" style="margin:0;">None yet.</span>` : state.emailFilters.excludedSenders.map(s=>`
           <span class="excl-chip">${escapeHTML(s)}<button data-unblock="${escapeAttr(s)}">${ICONS.close}</button></span>
@@ -7627,6 +7631,15 @@ function attachEmailEvents(){
         saveState();
         refreshSettingsIfOpen();
       });
+    });
+    const clearExclusionsBtn = document.getElementById("clearExclusionsBtn");
+    if(clearExclusionsBtn) clearExclusionsBtn.addEventListener("click", ()=>{
+      const n = state.emailFilters.excludedSenders.length;
+      if(!confirm(`Unblock all ${n} sender${n===1?"":"s"}? Their emails will be picked up again on the next Full Re-scan.`)) return;
+      state.emailFilters.excludedSenders = [];
+      saveState();
+      showToast(`Unblocked ${n} sender${n===1?"":"s"}`);
+      refreshSettingsIfOpen();
     });
     document.querySelectorAll("[data-block]").forEach(btn=>{
       btn.addEventListener("click", ()=>{
