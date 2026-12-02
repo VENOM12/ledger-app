@@ -7928,7 +7928,7 @@ async function syncNow(silent){
     refreshSettingsIfOpen();
     const totalFound = res.results.length + (res.expenseResults ? res.expenseResults.length : 0);
     const d = res.diag || {};
-    console.log(`[sync] window=${d.windowSize} envelopes=${d.envFetched} targets=${d.targets} classified=${d.classified} | confirmations=${cfTotal} noOrderNumber=${cfNoNum} created=${cfCreated} mergedIntoExisting=${cfMerged} cancelled=${cancelledCount}`);
+    console.log(`[sync] window=${d.windowSize} envelopes=${d.envFetched} targets=${d.targets} bodiesFetched=${d.sourced} classified=${d.classified} | confirmations=${cfTotal} noOrderNumber=${cfNoNum} created=${cfCreated} mergedIntoExisting=${cfMerged} cancelled=${cancelledCount}`);
     if(!silent || totalFound>0){
       const extras = [];
       if(addedCount) extras.push(`${addedCount} added to stock`);
@@ -7937,7 +7937,7 @@ async function syncNow(silent){
       // One persistent toast carrying the full diagnostic chain, so a sync
       // that under-counts can be pinned to the exact stage without the number
       // being overwritten by a second toast.
-      const diagLine = res.diag ? ` · scan ${d.windowSize}→${d.targets}→${d.classified} · ${cfTotal} confs (${cfNoNum} no#, ${cfCreated} new, ${cfMerged} merged)` : "";
+      const diagLine = res.diag ? ` · scan ${d.windowSize}→${d.targets}→bodies ${d.sourced}→${d.classified} · ${cfTotal} confs (${cfNoNum} no#, ${cfCreated} new, ${cfMerged} merged)` : "";
       showToast(`Synced ${elapsedSec}s — ${totalFound} found${extras.length ? `, ${extras.join(", ")}` : ""}${diagLine}`, cancelledCount ? "close" : "check");
     }
   }catch(e){

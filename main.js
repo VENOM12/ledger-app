@@ -456,7 +456,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const newlySeenIds = [];
   // Diagnostic counters, declared at function scope so they survive past the
   // inner mailbox-lock block where the window/target counts are computed.
-  const diag = { windowSize: 0, envFetched: 0, targets: 0, classified: 0, expenses: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0 };
   const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
 
   try {
@@ -552,8 +552,13 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       // batch size also keeps each IMAP command a sane length. ----
       const sourceBySeq = new Map();
       const targetSeqs = targets.map(t => t.seq);
-      for (let i = 0; i < targetSeqs.length; i += 200) {
-        const chunk = targetSeqs.slice(i, i + 200);
+      // Small batches: a single streamed fetch of ~200 large HTML bodies was
+      // being truncated by Gmail (it returned only a fraction of them), so the
+      // rest fell through to the throttled per-message fallback and were lost.
+      // 25-per-batch keeps each response small enough that Gmail returns it in
+      // full, while still being far fewer commands than one-per-message.
+      for (let i = 0; i < targetSeqs.length; i += 25) {
+        const chunk = targetSeqs.slice(i, i + 25);
         try {
           for await (const msg of client.fetch(chunk.join(','), { source: true })) {
             if (msg.source) sourceBySeq.set(msg.seq, msg.source);
@@ -567,6 +572,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       diag.windowSize = baseUids.length;
       diag.envFetched = envBySeq.size;
       diag.targets = targets.length;
+      let sourcedCount = 0;
 
       // ---- Pass 3: parse and classify each target. ----
       for (const t of targets) {
@@ -577,6 +583,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           try { const m = await client.fetchOne(t.seq, { source: true }); source = m && m.source; } catch (e) { continue; }
         }
         if (!source) continue;
+        sourcedCount++;
 
         let parsed;
         try { parsed = await simpleParser(source); } catch (e) { continue; }
@@ -660,6 +667,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         // actually succeeded, so a since-fixed bug in classifyEmail could
         // never get a second chance at the same email.
       }
+      diag.sourced = sourcedCount;
     } finally {
       lock.release();
     }
@@ -699,7 +707,7 @@ ipcMain.handle('email:sync', async (evt, { blockPromotions, excludedSenders, exp
   const allResults = [];
   const allExpenseResults = [];
   const accountErrors = [];
-  const diag = { windowSize: 0, envFetched: 0, targets: 0, classified: 0, expenses: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0 };
 
   for (const acc of accounts) {
     const outcome = await syncOneAccount(acc, { blockPromotions, excludeList, rules });
