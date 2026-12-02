@@ -454,6 +454,9 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const results = [];
   const expenseResults = [];
   const newlySeenIds = [];
+  // Diagnostic counters, declared at function scope so they survive past the
+  // inner mailbox-lock block where the window/target counts are computed.
+  const diag = { windowSize: 0, envFetched: 0, targets: 0, classified: 0, expenses: 0 };
   const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
 
   try {
@@ -560,6 +563,10 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           // below still retrieves anything the batch didn't return.
         }
       }
+
+      diag.windowSize = baseUids.length;
+      diag.envFetched = envBySeq.size;
+      diag.targets = targets.length;
 
       // ---- Pass 3: parse and classify each target. ----
       for (const t of targets) {
@@ -669,8 +676,9 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       patchAccountById(acc.id, { lastSyncISO: new Date().toISOString() });
     }
 
-    return { ok: true, results, expenseResults, accountId: acc.id,
-      diag: { windowSize: baseUids.length, envFetched: envBySeq.size, targets: targets.length, classified: results.length, expenses: expenseResults.length } };
+    diag.classified = results.length;
+    diag.expenses = expenseResults.length;
+    return { ok: true, results, expenseResults, accountId: acc.id, diag };
   } catch (err) {
     try { await client.logout(); } catch (e) { /* ignore */ }
     return { ok: false, error: humanizeImapError(err), accountId: acc.id };
