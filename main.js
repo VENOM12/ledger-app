@@ -498,6 +498,25 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         }
       }
 
+      // Order-related emails are found by a server-side SUBJECT search for
+      // each keyword and force-processed, so they are NEVER dropped by the
+      // 300-message cap below. The cap exists only to bound the cost of
+      // scanning an arbitrarily large inbox, but in a busy reseller inbox
+      // the 300 most recent messages can be all newsletters/receipts and
+      // push real order confirmations out of the inspected set entirely —
+      // which is exactly how a re-scan ended up "missing a lot" of orders.
+      // IMAP SUBJECT search is a case-insensitive substring match, so one
+      // term like "order" catches "Order Confirmation", "Your order", etc.
+      const SUBJECT_TERMS = ['order','confirmation','dispatch','despatch','shipped','shipment','delivery','delivered','tracking','parcel','collect','cancel','cancelled','sold','sale','invoice','receipt','payout','refund','expecting','arriving','ready'];
+      for (const term of SUBJECT_TERMS) {
+        try {
+          const subjUids = await client.search({ since, subject: term });
+          subjUids.forEach(u => forceProcess.add(u));
+        } catch (e) {
+          // Some servers don't support this search key well — skip silently.
+        }
+      }
+
       const capped = baseUids.slice(-300);
       const uidsToInspect = new Set([...capped, ...forceProcess]);
 
