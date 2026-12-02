@@ -498,40 +498,47 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         }
       }
 
-      // Order-related emails are found by a server-side SUBJECT search for
-      // each keyword and force-processed, so they are NEVER dropped by the
-      // 300-message cap below. The cap exists only to bound the cost of
-      // scanning an arbitrarily large inbox, but in a busy reseller inbox
-      // the 300 most recent messages can be all newsletters/receipts and
-      // push real order confirmations out of the inspected set entirely —
-      // which is exactly how a re-scan ended up "missing a lot" of orders.
-      // IMAP SUBJECT search is a case-insensitive substring match, so one
-      // term like "order" catches "Order Confirmation", "Your order", etc.
-      const SUBJECT_TERMS = ['order','confirmation','dispatch','despatch','shipped','shipment','delivery','delivered','tracking','parcel','collect','cancel','cancelled','sold','sale','invoice','receipt','payout','refund','expecting','arriving','ready'];
-      for (const term of SUBJECT_TERMS) {
+      // Inspect EVERY message in the window, not just the most recent few.
+      // A busy reseller inbox can take hundreds of newsletters/receipts a
+      // day, so capping inspection to the 300 newest messages pushed real
+      // order confirmations out of view entirely — the cause of a re-scan
+      // finding only a fraction of the orders actually sitting in the inbox
+      // (e.g. 13 of 41). Envelope headers are cheap, so they are pulled for
+      // the whole window in ONE bulk fetch; only messages whose SUBJECT
+      // actually looks order-related then get their full body fetched and
+      // parsed below, so the expensive work is still bounded to real orders.
+      // search({since}) returns the most recent messages, which sit in a
+      // contiguous block at the top of the mailbox, so a single range fetch
+      // from the lowest matched sequence number to the end covers them all.
+      const envBySeq = new Map();
+      if (baseUids.length) {
+        let minSeq = baseUids[0];
+        for (const u of baseUids) if (u < minSeq) minSeq = u;
         try {
-          const subjUids = await client.search({ since, subject: term });
-          subjUids.forEach(u => forceProcess.add(u));
+          for await (const msg of client.fetch(`${minSeq}:*`, { envelope: true })) {
+            envBySeq.set(msg.seq, msg.envelope || null);
+          }
         } catch (e) {
-          // Some servers don't support this search key well — skip silently.
+          // Bulk fetch unsupported/failed — the per-message fallback inside
+          // the loop still fetches each envelope individually.
         }
       }
-
-      const capped = baseUids.slice(-300);
-      const uidsToInspect = new Set([...capped, ...forceProcess]);
+      const uidsToInspect = new Set([...baseUids, ...forceProcess]);
 
       for (const uid of uidsToInspect) {
-        let envMsg;
-        try { envMsg = await client.fetchOne(uid, { envelope: true }); } catch (e) { continue; }
-        if (!envMsg || !envMsg.envelope) continue;
+        let envelope = envBySeq.has(uid) ? envBySeq.get(uid) : undefined;
+        if (envelope === undefined) {
+          try { const m = await client.fetchOne(uid, { envelope: true }); envelope = (m && m.envelope) || null; } catch (e) { continue; }
+        }
+        if (!envelope) continue;
 
-        // Cheapest possible skip: the envelope fetch alone tells us the
-        // message's stable, globally-unique Message-ID — no need to fetch
-        // and parse the full body again for something we've already seen.
-        const messageId = envMsg.envelope.messageId || null;
+        // Cheapest possible skip: the envelope alone tells us the message's
+        // stable, globally-unique Message-ID — no need to fetch and parse
+        // the full body again for something we've already seen.
+        const messageId = envelope.messageId || null;
         if (messageId && seenMessageIds.has(messageId)) continue;
 
-        const subject = envMsg.envelope.subject || '';
+        const subject = envelope.subject || '';
         const subjectMatches = KEYWORDS.test(subject);
         if (!subjectMatches && !forceProcess.has(uid)) continue;
 
@@ -580,7 +587,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           const amtMatch = bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
                             bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/);
           const amount = amtMatch ? parseFloat(amtMatch[1].replace(',', '')) : null;
-          const expenseDate = (parsed.date || envMsg.envelope.date || new Date()).toISOString();
+          const expenseDate = (parsed.date || envelope.date || new Date()).toISOString();
           expenseResults.push({
             amount, tag: matchedRule.tag, description: subject,
             date: expenseDate,
@@ -604,7 +611,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           fromName: fromAddr.name || '',
           fromEmail: fromAddr.address || '',
           toEmail: toAddr.address || '',
-          date: (parsed.date || envMsg.envelope.date || new Date()).toISOString()
+          date: (parsed.date || envelope.date || new Date()).toISOString()
         });
         if (classified) {
           classified.messageId = messageId || null;
@@ -1445,7 +1452,14 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // outright now. Other platforms keep the broader wording.
   const isEbaySender = /ebay\./i.test(fromEmail || '') || /ebay/i.test(fromName || '');
   const ebaySaleSubject = /you made the sale|\bitem sold\b|your items? (?:has |have )?sold|you['\u2019]?ve sold|\byou sold\b|\bsold!/i.test(subject);
-  if (isEbaySender && !ebaySaleSubject && /\b(?:payouts?|funds|you['\u2019]?ve been paid|payment (?:received|sent)|paid out)\b/i.test(subject)) return null;
+  // eBay is where this user SELLS, so the only thing worth detecting from an
+  // eBay email is a sale. Everything else eBay sends \u2014 purchase/"order
+  // confirmed" notices, dispatch and delivery updates, payout/funds emails,
+  // offers, messages \u2014 shares enough wording with the generic retailer
+  // 'confirmed'/'shipped' rules below that it was being logged as a phantom
+  // purchase order in the Orders list. Anything from eBay that isn't a sale
+  // is ignored outright here, before any of those rules can match it.
+  if (isEbaySender && !ebaySaleSubject) return null;
   let status = null;
   if (isEbaySender ? ebaySaleSubject : /(you sold|item sold|has sold|your listing sold|congratulations.*sold|payment received|you.ve been paid|payout (of|is|available)|funds available)/i.test(hay)) status = 'sold';
   // A cancellation email shares the exact same "Order Details / Order
