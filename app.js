@@ -7937,7 +7937,7 @@ async function syncNow(silent){
       // One persistent toast carrying the full diagnostic chain, so a sync
       // that under-counts can be pinned to the exact stage without the number
       // being overwritten by a second toast.
-      const diagLine = res.diag ? ` · scan ${d.windowSize}→env ${d.envFetched}→${d.targets} · Smyths in window ${d.smyWindow} (seenSkip ${d.smySeenSkip}, kwFail ${d.smyKwFail}) → reached ${d.smySeen} (promo ${d.smyPromo}, null ${d.smyNull}, ok ${d.smyOk}) · ${cfTotal} confs (${cfCreated} new, ${cfMerged} merged)` : "";
+      const diagLine = res.diag ? ` · Smyths in window ${d.smyWindow} (seenSkip ${d.smySeenSkip}, kwFail ${d.smyKwFail}, BLOCKED ${d.smyExcl}) → reached ${d.smySeen} (promo ${d.smyPromo}, null ${d.smyNull}, ok ${d.smyOk}) · blockList=${d.excludeCount} · ${cfTotal} confs (${cfCreated} new, ${cfMerged} merged)` : "";
       showToast(`Synced ${elapsedSec}s — ${totalFound} found${extras.length ? `, ${extras.join(", ")}` : ""}${diagLine}`, cancelledCount ? "close" : "check");
     }
   }catch(e){

@@ -606,6 +606,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         const fromEmail = (fromAddr.address || '').toLowerCase();
 
         if (fromEmail && excludeList.some(ex => fromEmail.includes(ex))) {
+          if (/smyths/i.test(subject) || /smyths/i.test(fromAddr.name || '') || /smyths/i.test(fromEmail)) smyExcl++;
           if (messageId) newlySeenIds.push(messageId); // deliberately blocked — a definitive outcome, safe to remember
           continue;
         }
