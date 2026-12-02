@@ -400,6 +400,26 @@ ipcMain.handle('email:removeAccount', (evt, { id }) => {
 // merge logic itself (matching by order number for orders, and by
 // sender+date+amount for sales) is what actually prevents duplicates, not
 // the "already seen" tracking this clears.
+ipcMain.handle('email:forgetMessages', (evt, { ids, sinceISO }) => {
+  // Used when the user deletes a detected order: forgetting the source
+  // email(s) makes the order eligible for re-detection on the very next
+  // sync, instead of only on a full re-scan. The sync window is also
+  // pulled back to cover the email's own date so a normal sync actually
+  // reaches it again.
+  const set = new Set((ids || []).filter(Boolean));
+  if (!set.size) return { ok: true };
+  try {
+    const accounts = loadAccounts();
+    accounts.forEach(acc => {
+      const kept = (acc.processedMessageIds || []).filter(x => !set.has(x));
+      const patch = { processedMessageIds: kept };
+      if (sinceISO && (!acc.lastSyncISO || new Date(sinceISO) < new Date(acc.lastSyncISO))) patch.lastSyncISO = sinceISO;
+      patchAccountById(acc.id, patch);
+    });
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
 ipcMain.handle('email:resetTracking', (evt, { id, days }) => {
   // Widened from 48 hours — that defeats the actual purpose of this
   // button, which exists specifically so a detection/extraction fix can
@@ -568,6 +588,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           date: (parsed.date || envMsg.envelope.date || new Date()).toISOString()
         });
         if (classified) {
+          classified.messageId = messageId || null;
           results.push(classified);
           saveEmailToTaxRecords('Orders', classified.date, classified.retailer, subject, full.source);
           if (messageId) newlySeenIds.push(messageId); // successfully classified — a definitive outcome

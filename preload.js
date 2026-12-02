@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('emailAPI', {
   updateAccountCatchAll: (id, catchAllDomains) => ipcRenderer.invoke('email:updateAccountCatchAll', { id, catchAllDomains }),
   removeAccount: (id) => ipcRenderer.invoke('email:removeAccount', { id }),
   resetTracking: (id, days) => ipcRenderer.invoke('email:resetTracking', { id, days }),
+  forgetMessages: (ids, sinceISO) => ipcRenderer.invoke('email:forgetMessages', { ids, sinceISO }),
   sync: (opts) => ipcRenderer.invoke('email:sync', opts)
 });
 

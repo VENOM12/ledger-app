@@ -3808,7 +3808,7 @@ function bindAllOrdersResultEvents(){
   document.querySelectorAll("[data-remove]").forEach(btn=>{
     btn.addEventListener("click", (e)=>{
       e.stopPropagation();
-      state.pendingOrders = state.pendingOrders.filter(p=>p.id!==btn.dataset.remove);
+      deleteOrderAndForget(btn.dataset.remove);
       saveState();
       renderAllOrdersResults();
     });
@@ -7544,7 +7544,7 @@ function attachEmailEvents(){
     });
     document.querySelectorAll("[data-remove]").forEach(btn=>{
       btn.addEventListener("click", ()=>{
-        state.pendingOrders = state.pendingOrders.filter(p=>p.id!==btn.dataset.remove);
+        deleteOrderAndForget(btn.dataset.remove);
         saveState();
         refreshSettingsIfOpen();
       });
@@ -8014,8 +8014,10 @@ function lookbackDays(amt, unit){
   return unit==="hours" ? a/24 : a;
 }
 function lookbackControlHTML(idAmt, idUnit, amt, unit){
-  return `<input type="number" id="${idAmt}" value="${escapeAttr(String(amt))}" min="1" step="1" style="width:74px;height:34px;">
-    <select id="${idUnit}" style="width:auto;height:34px;padding:0 26px 0 10px;">
+  const inBox = "width:70px;height:34px;border:1px solid var(--border);background:var(--card-2);border-radius:var(--radius-sm);padding:0 10px;color:var(--text);outline:none;";
+  const selBox = "width:auto;height:34px;border:1px solid var(--border);background:var(--card-2);border-radius:var(--radius-sm);padding:0 28px 0 10px;color:var(--text);outline:none;";
+  return `<input type="number" id="${idAmt}" value="${escapeAttr(String(amt))}" min="1" step="1" style="${inBox}">
+    <select id="${idUnit}" style="${selBox}">
       <option value="hours" ${unit==="hours"?"selected":""}>hours</option>
       <option value="days" ${unit==="days"?"selected":""}>days</option>
     </select>`;
@@ -8491,6 +8493,24 @@ function attachSkuEvents(item){
   });
 }
 
+function deleteOrderAndForget(orderId){
+  const p = state.pendingOrders.find(o=>o.id===orderId);
+  state.pendingOrders = state.pendingOrders.filter(o=>o.id!==orderId);
+  if(p && window.emailAPI && window.emailAPI.forgetMessages){
+    const ids = [p.sourceMessageId, p.cancelMessageId].filter(Boolean);
+    if(ids.length){
+      // Pull the sync window back to just before this order's date so the
+      // next ordinary sync actually re-reaches these emails, and forget
+      // them so they're reprocessed — the order (and any cancellation for
+      // it) then re-appears on the next sync instead of needing a full
+      // re-scan of everything.
+      const base = p.orderDate ? new Date(p.orderDate+"T00:00:00") : new Date(Date.now()-7*86400000);
+      const sinceISO = new Date(base.getTime() - 2*86400000).toISOString();
+      window.emailAPI.forgetMessages(ids, sinceISO).catch(()=>{});
+    }
+  }
+}
+
 function normTrack(t){ return (t||"").toString().replace(/\s+/g,"").toUpperCase(); }
 
 function mergeSyncResults(results){
@@ -8545,6 +8565,7 @@ function mergeSyncResults(results){
         if(linkedOrder && linkedOrder.status!=="delivered"){
           linkedOrder.status = "cancelled";
           linkedOrder.cancelReason = "Retailer cancelled this order.";
+          if(r.messageId) linkedOrder.cancelMessageId = r.messageId;
         }
         cancelledCount++;
       }
@@ -8736,7 +8757,7 @@ function mergeSyncResults(results){
           expectedDelivery:r.expectedDelivery, expectedDeliveryTime:r.expectedDeliveryTime||null,
           carrier:r.carrier||null, trackingNumber:r.trackingNumber||null,
           toEmail:r.toEmail||null,
-          orderNumber:r.orderNumber, status:"confirmed", addedToStockId:item.id, isPKCPreorder:true
+          orderNumber:r.orderNumber, status:"confirmed", addedToStockId:item.id, isPKCPreorder:true, sourceMessageId:r.messageId||null
         });
         addedCount++;
       }
@@ -8759,7 +8780,7 @@ function mergeSyncResults(results){
           // blocked.
           partialItemList: !!r.partialItemList,
           additionalItemsNotShown: r.partialItemList ? (r.additionalItemsNotShown||0) : null,
-          orderNumber:r.orderNumber, status:"confirmed", addedToStockId:null, isPKCPreorder:false
+          orderNumber:r.orderNumber, status:"confirmed", addedToStockId:null, isPKCPreorder:false, sourceMessageId:r.messageId||null
         });
       } else if(r.lineItems && r.lineItems.length){
         const existingIsEmpty = !existing.lineItems || !existing.lineItems.length || existing.lineItems.every(li=>looksLikeGarbageItemName(li.name));
@@ -8849,7 +8870,7 @@ function mergeSyncResults(results){
           carrier:r.carrier||null, trackingNumber:r.trackingNumber||null, pickupCode:r.pickupCode||null,
           collectStore:r.collectStore||null, collectBy:r.collectBy||null, collectByTime:r.collectByTime||null,
           toEmail:r.toEmail||null, deliveryAddress:r.deliveryAddress||null, recipientName:r.recipientName||null, lineItems:r.lineItems||[],
-          orderNumber:r.orderNumber, status:r.status, addedToStockId:null, isPKCPreorder:false
+          orderNumber:r.orderNumber, status:r.status, addedToStockId:null, isPKCPreorder:false, sourceMessageId:r.messageId||null
         });
       }
     } else if(r.status==="delivered"){
@@ -8910,7 +8931,7 @@ function mergeSyncResults(results){
         state.pendingOrders.unshift({
           id: uid(), matchKey:key, retailer:r.retailer, price:r.price, postage:r.postage||0, fromEmail:r.fromEmail||null,
           orderDate, expectedDelivery:null, expectedDeliveryTime:null, carrier:r.carrier||null, trackingNumber:r.trackingNumber||null,
-          orderNumber:r.orderNumber, status:"delivered", addedToStockId:item.id, isPKCPreorder:false
+          orderNumber:r.orderNumber, status:"delivered", addedToStockId:item.id, isPKCPreorder:false, sourceMessageId:r.messageId||null
         });
         addedCount++;
       }
