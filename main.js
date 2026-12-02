@@ -456,7 +456,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const newlySeenIds = [];
   // Diagnostic counters, declared at function scope so they survive past the
   // inner mailbox-lock block where the window/target counts are computed.
-  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0, smyWindow: 0, smySeenSkip: 0, smyKwFail: 0 };
   const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
 
   try {
@@ -537,18 +537,23 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
       // ---- Pass 1: from the cheap envelope headers, pick the messages worth
       // reading in full (order-related subject, not already seen). ----
       const targets = [];
+      let smyWindow = 0, smySeenSkip = 0, smyKwFail = 0, smyNoEnv = 0;
       for (const uid of uidsToInspect) {
         let envelope = envBySeq.has(uid) ? envBySeq.get(uid) : undefined;
         if (envelope === undefined) {
           try { const m = await client.fetchOne(uid, { envelope: true }); envelope = (m && m.envelope) || null; } catch (e) { continue; }
         }
-        if (!envelope) continue;
-        const messageId = envelope.messageId || null;
-        if (messageId && seenMessageIds.has(messageId)) continue;
+        if (!envelope) { continue; }
         const subject = envelope.subject || '';
-        if (!KEYWORDS.test(subject) && !forceProcess.has(uid)) continue;
+        const isSmyEnv = /smyths/i.test(subject) || (envelope.from || []).some(f => /smyths/i.test(f.name || '') || /smyths/i.test(f.address || ''));
+        if (isSmyEnv) smyWindow++;
+        const messageId = envelope.messageId || null;
+        if (messageId && seenMessageIds.has(messageId)) { if (isSmyEnv) smySeenSkip++; continue; }
+        if (!KEYWORDS.test(subject) && !forceProcess.has(uid)) { if (isSmyEnv) smyKwFail++; continue; }
         targets.push({ seq: uid, messageId, subject, envDate: envelope.date || null });
       }
+      diag.smyWindow = smyWindow; diag.smySeenSkip = smySeenSkip; diag.smyKwFail = smyKwFail;
+      void smyNoEnv;
 
       // ---- Pass 2: fetch the FULL source of every target with streamed
       // batch fetches, not one request per message. Gmail throttles a rapid
@@ -724,7 +729,7 @@ ipcMain.handle('email:sync', async (evt, { blockPromotions, excludedSenders, exp
   const allResults = [];
   const allExpenseResults = [];
   const accountErrors = [];
-  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0 };
+  const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0, smyWindow: 0, smySeenSkip: 0, smyKwFail: 0 };
 
   for (const acc of accounts) {
     const outcome = await syncOneAccount(acc, { blockPromotions, excludeList, rules });
