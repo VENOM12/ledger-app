@@ -281,6 +281,7 @@ if(!Array.isArray(state.distributorItems)) state.distributorItems = [];
 if(!state.distributorName) state.distributorName = "";
 if(!Array.isArray(state.importItems)) state.importItems = [];
 if(!state.recordedSaleKeys || typeof state.recordedSaleKeys!=="object") state.recordedSaleKeys = {};
+if(!state.dismissedOrderKeys || typeof state.dismissedOrderKeys!=="object") state.dismissedOrderKeys = {};
 if(!Array.isArray(state.autoSaleLog)) state.autoSaleLog = [];
 if(!state.ebaySync) state.ebaySync = { trackFrom: null, lastSync: null, lastError: null };
 if(!state.resync) state.resync = { emailAmt: 30, emailUnit: "days", ebayAmt: 90, ebayUnit: "days" };
@@ -7914,6 +7915,7 @@ async function syncNow(silent){
   if(!emailUI.accounts || emailUI.accounts.length===0 || emailUI.syncing) return;
   emailUI.syncing = true;
   const syncStartedAt = Date.now();
+  emailUI.syncStartedAt = syncStartedAt;
   if(!silent) refreshSettingsIfOpen();
   try{
     const res = await window.emailAPI.sync({
@@ -7966,7 +7968,17 @@ function startAutoSync(){
   stopAutoSync();
   if(!emailUI.accounts || emailUI.accounts.length===0) return;
   autoSyncTimer = setInterval(()=>{
-    if(emailUI.accounts && emailUI.accounts.length>0 && !emailUI.syncing) syncNow(true);
+    if(!emailUI.accounts || emailUI.accounts.length===0) return;
+    // Safety net: if a previous sync somehow never cleared its flag (a hung
+    // connection, an error that escaped), unstick it after a few minutes so
+    // auto-sync doesn't silently stop forever. The IMAP timeouts should make
+    // this rare, but a desktop app left running for days shouldn't depend on
+    // that being perfect.
+    if(emailUI.syncing){
+      if(emailUI.syncStartedAt && (Date.now() - emailUI.syncStartedAt) > 5*60*1000){ emailUI.syncing = false; }
+      else return;
+    }
+    syncNow(true);
   }, AUTO_SYNC_INTERVAL_MS);
 }
 function stopAutoSync(){
@@ -8515,18 +8527,14 @@ function attachSkuEvents(item){
 function deleteOrderAndForget(orderId){
   const p = state.pendingOrders.find(o=>o.id===orderId);
   state.pendingOrders = state.pendingOrders.filter(o=>o.id!==orderId);
-  if(p && window.emailAPI && window.emailAPI.forgetMessages){
-    const ids = [p.sourceMessageId, p.cancelMessageId].filter(Boolean);
-    if(ids.length){
-      // Pull the sync window back to just before this order's date so the
-      // next ordinary sync actually re-reaches these emails, and forget
-      // them so they're reprocessed — the order (and any cancellation for
-      // it) then re-appears on the next sync instead of needing a full
-      // re-scan of everything.
-      const base = p.orderDate ? new Date(p.orderDate+"T00:00:00") : new Date(Date.now()-7*86400000);
-      const sinceISO = new Date(base.getTime() - 2*86400000).toISOString();
-      window.emailAPI.forgetMessages(ids, sinceISO).catch(()=>{});
-    }
+  // A hand-deletion is permanent: remember the order's key so a later
+  // re-scan of the same email can't bring it back. (This replaces the old
+  // behaviour that deliberately re-fetched the email — which was for a
+  // different problem and had the opposite, unwanted effect of resurrecting
+  // anything the user deleted.)
+  if(p && p.matchKey){
+    if(!state.dismissedOrderKeys || typeof state.dismissedOrderKeys!=="object") state.dismissedOrderKeys = {};
+    state.dismissedOrderKeys[p.matchKey] = true;
   }
 }
 
@@ -8696,6 +8704,9 @@ function mergeSyncResults(results){
     const key = r.orderNumber ? ("num:"+r.orderNumber) : ("guess:"+r.retailer.toLowerCase()+"|"+(r.price||0)+"|"+(r.date||"").slice(0,10)+"|"+((r.toEmail||r.recipientName||"")).toLowerCase());
     // Orders the user turned into an expense stay gone on later re-scans.
     if(state.orderExpenseKeys.includes(key)) return;
+    // Orders the user deleted by hand stay deleted — a re-scan must not
+    // resurrect them (e.g. a carrier/junk entry that was cleared on purpose).
+    if(state.dismissedOrderKeys && state.dismissedOrderKeys[key]) return;
     let existing = state.pendingOrders.find(p=>p.matchKey===key);
     // The strict guess-key above requires an exact match on price and
     // date, which almost never holds between an order's own lifecycle
@@ -8958,17 +8969,13 @@ function mergeSyncResults(results){
         const item = createStockItemFromOrder(existing);
         existing.addedToStockId = item.id;
         addedCount++;
-      } else if(!existing){
-        const orderDate = (r.date||new Date().toISOString()).slice(0,10);
-        const stub = { retailer:r.retailer, price:r.price, orderDate };
-        const item = createStockItemFromOrder(stub);
-        state.pendingOrders.unshift({
-          id: uid(), matchKey:key, retailer:r.retailer, price:r.price, postage:r.postage||0, fromEmail:r.fromEmail||null,
-          orderDate, expectedDelivery:null, expectedDeliveryTime:null, carrier:r.carrier||null, trackingNumber:r.trackingNumber||null,
-          orderNumber:r.orderNumber, status:"delivered", addedToStockId:item.id, isPKCPreorder:false, sourceMessageId:r.messageId||null
-        });
-        addedCount++;
       }
+      // Note: a "delivered" email that matches NO existing order used to
+      // fabricate a brand-new order AND a stock item here. That turned any
+      // stray delivery/parcel notice (DHL, Amazon Logistics, a random
+      // courier) into phantom stock. A delivery is only ever an update to an
+      // order we already know about — if there's no existing order, it's
+      // ignored, exactly like the carrier guard higher up.
     }
   });
   return { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged };

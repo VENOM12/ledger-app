@@ -9,6 +9,15 @@ const nodemailer = require('nodemailer');
 
 let mainWindow = null;
 
+// Keep the app alive through stray errors instead of letting the whole
+// process die silently (which showed up as the app being "crashed" after
+// being left open overnight). A background IMAP sync, an auto-updater check
+// or a timer firing at a bad moment could throw a rejection no one caught;
+// logging and carrying on is far better for a long-running desktop app than
+// a hard exit.
+process.on('uncaughtException', (err) => { try { console.error('[uncaughtException]', err && err.stack || err); } catch (e) {} });
+process.on('unhandledRejection', (reason) => { try { console.error('[unhandledRejection]', reason && reason.stack || reason); } catch (e) {} });
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1180,
@@ -361,7 +370,10 @@ ipcMain.handle('email:addAccount', async (evt, { email, password, host, port, se
   const client = new ImapFlow({
     host, port, secure,
     auth: { user: email, pass: password },
-    logger: false
+    logger: false,
+    connectionTimeout: 30000,
+    greetingTimeout: 20000,
+    socketTimeout: 90000
   });
   try {
     await client.connect();
@@ -448,7 +460,15 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   const client = new ImapFlow({
     host: acc.host, port: acc.port, secure: acc.secure,
     auth: { user: acc.email, pass: acc.password },
-    logger: false
+    logger: false,
+    // Hard timeouts so a dead/stalled connection can never hang the sync
+    // forever. A hung sync used to leave the renderer's "syncing" flag stuck
+    // on, after which auto-sync quietly stopped picking anything up until the
+    // app was restarted. Now the connection errors out and the next sync
+    // starts clean.
+    connectionTimeout: 30000,
+    greetingTimeout: 20000,
+    socketTimeout: 90000
   });
 
   const results = [];
@@ -1495,7 +1515,11 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // "sold"/"you got paid" emails were otherwise logged as phantom sales.
   if (/\bvinted\b/i.test(fromEmail || '') || /\bvinted\b/i.test(fromName || '')) return null;
 
-  const carrierDomains = /\b(fedex|ups|dhl|usps|royal\s?mail|evri|yodel|hermes|dpd|parcelforce|tnt|gls|in\s?post)\b/i;
+  // Prefix match (no trailing boundary) for the distinctive names so
+  // "dhlparcel", "dhlexpress", "evri.com" etc. are still recognised; the
+  // short/ambiguous ones keep both boundaries so they don't match inside
+  // ordinary words.
+  const carrierDomains = /(\bfedex|\bdhl|\broyal\s?mail|\bevri|\byodel|\bhermes|\bparcelforce|\bin\s?post|\bamazon\s?logistics|\bups\b|\busps\b|\bdpd\b|\btnt\b|\bgls\b)/i;
   const isCarrierSender = carrierDomains.test(fromEmail || '') || carrierDomains.test(fromName || '');
 
   // Sentences that merely TALK ABOUT a later stage must not be read as that
