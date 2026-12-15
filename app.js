@@ -2417,13 +2417,16 @@ function marketDashboardHTML(){
   // dispatch, so that money hasn't actually left). Once an order is
   // delivered it becomes stock, so it drops out of this and into Stock
   // Market Value instead.
-  const tiedUp = state.pendingOrders.filter(p =>
+  const tiedUpOrders = state.pendingOrders.filter(p =>
     p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center"
-  ).reduce((s,p)=>s+(p.price||0),0);
-  const tiedUpCount = state.pendingOrders.filter(p =>
-    p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center"
-  ).length;
-  const tiedTip = `${tiedUpCount} order${tiedUpCount===1?"":"s"} paid for but not yet delivered. Excludes preorders not yet charged. Becomes stock value once delivered.`;
+  );
+  // Imports that are paid for but haven't landed yet count as tied-up money
+  // too (item cost + duty/VAT/reshipper fees), on the same basis as orders.
+  const importsOutstanding = importsOutstandingValue();
+  const outstandingImportCount = (state.importItems||[]).filter(d=>!d.delivered && importRemainingQty(d)>0).length;
+  const tiedUp = tiedUpOrders.reduce((s,p)=>s+(p.price||0),0) + importsOutstanding;
+  const tiedUpCount = tiedUpOrders.length + outstandingImportCount;
+  const tiedTip = `${tiedUpCount} undelivered order${tiedUpCount===1?"":"s"}/import${tiedUpCount===1?"":"s"} paid for but not yet arrived${importsOutstanding>0?` (incl. ${fmtMoney(importsOutstanding)} in imports)`:""}. Excludes preorders not yet charged. Becomes stock value once delivered.`;
   return `
     <div class="stat-grid" style="margin-top:14px;">
       ${statCard("layers","Stock Market Value", fmtMoney(m.value), "var(--cyan)", "var(--cyan-bg)", tip)}
