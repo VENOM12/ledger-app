@@ -282,6 +282,8 @@ if(!state.distributorName) state.distributorName = "";
 if(!Array.isArray(state.importItems)) state.importItems = [];
 if(!state.recordedSaleKeys || typeof state.recordedSaleKeys!=="object") state.recordedSaleKeys = {};
 if(!state.dismissedOrderKeys || typeof state.dismissedOrderKeys!=="object") state.dismissedOrderKeys = {};
+if(!Array.isArray(state.recurringExpenses)) state.recurringExpenses = [];
+if(!state.deletedExpenseIds || typeof state.deletedExpenseIds!=="object") state.deletedExpenseIds = {};
 if(!Array.isArray(state.autoSaleLog)) state.autoSaleLog = [];
 if(!state.ebaySync) state.ebaySync = { trackFrom: null, lastSync: null, lastError: null };
 if(!state.resync) state.resync = { emailAmt: 30, emailUnit: "days", ebayAmt: 90, ebayUnit: "days" };
@@ -337,13 +339,17 @@ function periodQualifier(period){
 }
 
 function periodStart(period){
+  // Calendar-aligned, not rolling: "This Week" starts Monday of the current
+  // week, "This Month" on the 1st, "This Year" on 1 January — matching the
+  // "This X" labels, so profit is reported per calendar period rather than
+  // over a trailing window.
   const now = new Date();
   const d = new Date(now); d.setHours(0,0,0,0);
   switch(period){
     case "Day": return d;
-    case "Week": d.setDate(d.getDate()-6); return d;
-    case "Month": { const m=new Date(now); m.setMonth(m.getMonth()-1); return m; }
-    case "Year": { const y=new Date(now); y.setFullYear(y.getFullYear()-1); return y; }
+    case "Week": { const wd=d.getDay(); d.setDate(d.getDate()-(wd===0?6:wd-1)); return d; }
+    case "Month": return new Date(now.getFullYear(), now.getMonth(), 1);
+    case "Year": return new Date(now.getFullYear(), 0, 1);
     default: return null;
   }
 }
@@ -680,6 +686,10 @@ function dashboardHTML(){
   const cogs = salesInPeriod.reduce((s,p)=> s + p.sale.quantitySold*p.item.purchasePricePerUnit, 0);
   const roiCostBasis = cogs + totalExpenses;
   const roiVal = roiCostBasis>0 ? (totalProfit/roiCostBasis)*100 : 0;
+  // Margin = profit as a share of the money that came IN (revenue), not of
+  // what the stock cost. Based on sales profit before general expenses,
+  // since margin is about the sales themselves.
+  const marginVal = totalRev>0 ? (salesProfitGross/totalRev)*100 : 0;
 
   // Forward-looking window (unlike periodStart, which looks backward for
   // spend/profit history) — "Day" means due today, "Week" means due in
@@ -740,7 +750,7 @@ function dashboardHTML(){
     <div class="stat-grid">
       ${statCard("cart", `Total Spent ${periodQualifier(ui.period)}`, fmtMoney(totalSpent), "var(--blue)", "var(--blue-bg)")}
       ${statCard("trend", `Total Profit ${periodQualifier(ui.period)}`, fmtMoney(totalProfit), totalProfit>=0?"var(--green)":"var(--red)", totalProfit>=0?"var(--green-bg)":"var(--red-bg)")}
-      ${statCard("percent", `ROI ${periodQualifier(ui.period)}`, fmtPct(roiVal), roiVal>=0?"var(--green)":"var(--red)", roiVal>=0?"var(--green-bg)":"var(--red-bg)")}
+      ${statCard("percent", `Margin ${periodQualifier(ui.period)}`, fmtPct(marginVal), marginVal>=0?"var(--green)":"var(--red)", marginVal>=0?"var(--green-bg)":"var(--red-bg)")}
       ${statCard("cash", `Revenue ${periodQualifier(ui.period)}`, fmtMoney(totalRev), "var(--cyan)", "var(--cyan-bg)")}
       ${statCard("cart", `Expenses ${periodQualifier(ui.period)}`, fmtMoney(totalExpenses), "var(--red)", "var(--red-bg)")}
     </div>
@@ -884,14 +894,19 @@ function profitSeriesForPeriod(period){
     return [{date: new Date(today), value: profitOnDate(iso), expenses: expensesOnDate(iso)}];
   }
   if(period==="Week" || period==="Month"){
-    const spanDays = period==="Week" ? 6 : 29;
-    const days = [];
-    for(let i=spanDays; i>=0; i--){ const d=new Date(today); d.setDate(d.getDate()-i); days.push(d); }
+    // Calendar-aligned: the days of the current week (from Monday) or the
+    // current month (from the 1st) up to today, not a trailing N days.
+    let start;
+    if(period==="Week"){ start=new Date(today); const wd=start.getDay(); start.setDate(start.getDate()-(wd===0?6:wd-1)); }
+    else { start=new Date(today.getFullYear(), today.getMonth(), 1); }
+    const days=[];
+    for(let d=new Date(start); d<=today; d.setDate(d.getDate()+1)) days.push(new Date(d));
     return days.map(d=>{ const iso=localISO(d); return {date:d, value: profitOnDate(iso), expenses: expensesOnDate(iso)}; });
   }
   if(period==="Year"){
-    const months = [];
-    for(let i=11; i>=0; i--){ months.push(new Date(today.getFullYear(), today.getMonth()-i, 1)); }
+    // The current calendar year: January through the current month.
+    const months=[];
+    for(let mo=0; mo<=today.getMonth(); mo++) months.push(new Date(today.getFullYear(), mo, 1));
     return months.map(d=>({date:d, value: profitInMonth(d.getFullYear(), d.getMonth()), expenses: expensesInMonth(d.getFullYear(), d.getMonth())}));
   }
   // All Time: monthly from the earliest sale OR expense on record through
@@ -1631,6 +1646,24 @@ function openBreakdownDetailModal(title, label, sourceEntries){
   document.getElementById("closeBreakdownDetail").addEventListener("click", ()=>{ document.getElementById("modalRoot").innerHTML=""; });
 }
 
+function monthlyProfitRows(n){
+  const today = new Date(); today.setHours(0,0,0,0);
+  const rows = [];
+  for(let i=0;i<n;i++){
+    const d = new Date(today.getFullYear(), today.getMonth()-i, 1);
+    const y = d.getFullYear(), m = d.getMonth();
+    let rev = 0;
+    state.items.forEach(it=>it.sales.forEach(sl=>{
+      const sd = new Date(sl.saleDate);
+      if(sd.getFullYear()===y && sd.getMonth()===m) rev += saleRevenue(sl);
+    }));
+    const exp = expensesInMonth(y, m);
+    const net = profitInMonth(y, m) - exp;
+    rows.push({ label: d.toLocaleDateString("en-GB",{month:"short",year:"numeric"}), revenue: rev, expenses: exp, profit: net });
+  }
+  return rows;
+}
+
 function analyticsHTML(){
   const start = periodStart(analyticsUI.period);
   const inPeriod = d => !start || new Date(d) >= start;
@@ -1732,6 +1765,26 @@ function analyticsHTML(){
       <div class="segmented">
         ${["Day","Week","Month","Year","All Time"].map(p=>`<button class="${analyticsUI.period===p?"active":""}" data-analytics-period="${p}">${p==="All Time"?"All":p}</button>`).join("")}
       </div>
+    </div>
+
+    <div class="card panel" style="margin-bottom:16px;padding:14px 16px;">
+      <div class="panel-title">Profit by Month</div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="color:var(--text-dim);font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;">
+          <th style="text-align:left;padding:6px 4px;">Month</th>
+          <th style="text-align:right;padding:6px 4px;">Revenue</th>
+          <th style="text-align:right;padding:6px 4px;">Expenses</th>
+          <th style="text-align:right;padding:6px 4px;">Net Profit</th>
+        </tr></thead>
+        <tbody>
+          ${monthlyProfitRows(12).map(r=>`<tr style="border-top:1px solid var(--border);">
+            <td style="text-align:left;padding:7px 4px;">${r.label}</td>
+            <td class="mono" style="text-align:right;padding:7px 4px;">${fmtMoney(r.revenue)}</td>
+            <td class="mono" style="text-align:right;padding:7px 4px;color:${r.expenses?"var(--red)":"var(--text-dim)"};">${r.expenses?fmtMoney(r.expenses):"—"}</td>
+            <td class="mono ${r.profit>=0?"pos":"neg"}" style="text-align:right;padding:7px 4px;font-weight:600;">${fmtMoney(r.profit)}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
     </div>
 
     <div class="card panel" style="margin-bottom:16px;padding:14px 16px;">
@@ -2358,11 +2411,24 @@ function marketDashboardHTML(){
     </div>`;
   }
   const tip = `${m.pricedCount} of ${m.liveCount} in-stock products have a market price. Before selling fees and postage.`;
+  // Money currently tied up in orders that are paid for but haven't arrived
+  // yet: confirmed/shipped orders that aren't delivered or cancelled, minus
+  // preorders that haven't been charged yet (Pokémon Center bills on
+  // dispatch, so that money hasn't actually left). Once an order is
+  // delivered it becomes stock, so it drops out of this and into Stock
+  // Market Value instead.
+  const tiedUp = state.pendingOrders.filter(p =>
+    p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center"
+  ).reduce((s,p)=>s+(p.price||0),0);
+  const tiedUpCount = state.pendingOrders.filter(p =>
+    p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center"
+  ).length;
+  const tiedTip = `${tiedUpCount} order${tiedUpCount===1?"":"s"} paid for but not yet delivered. Excludes preorders not yet charged. Becomes stock value once delivered.`;
   return `
     <div class="stat-grid" style="margin-top:14px;">
       ${statCard("layers","Stock Market Value", fmtMoney(m.value), "var(--cyan)", "var(--cyan-bg)", tip)}
       ${statCard("trend","Unrealised Profit", (m.profit>=0?"+":"")+fmtMoney(m.profit), m.profit>=0?"var(--green)":"var(--red)", m.profit>=0?"var(--green-bg)":"var(--red-bg)", tip)}
-      ${statCard("percent","Unrealised ROI", fmtPct(m.roi), m.roi>=0?"var(--green)":"var(--red)", m.roi>=0?"var(--green-bg)":"var(--red-bg)", tip)}
+      ${statCard("cart","Tied Up in Orders", fmtMoney(tiedUp), "var(--gold)", "var(--gold-bg)", tiedTip)}
     </div>
     <div style="display:flex;align-items:center;gap:10px;margin-top:6px;flex-wrap:wrap;">
       <span class="hint" style="margin:0;">${m.pricedCount} of ${m.liveCount} products priced · at cost ${fmtMoney(m.cost)} · before fees</span>
@@ -6571,6 +6637,8 @@ let expensesUI = { tagFilter: "All" };
 
 
 function expensesHTML(){
+  applyRecurringExpenses();
+  const recurring = state.recurringExpenses || [];
   return `
     <div class="toolbar-row">
       <select id="expenseTagFilterSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
@@ -6579,6 +6647,18 @@ function expensesHTML(){
       </select>
       <button class="btn-primary" id="addExpenseBtn">${ICONS.plus} Add Expense</button>
     </div>
+    ${recurring.length ? `
+    <div class="card panel" style="margin-bottom:14px;padding:14px 16px;">
+      <div class="panel-title">Recurring</div>
+      ${recurring.map(r=>`
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);">
+          <div style="min-width:0;">
+            <div style="font-weight:600;font-size:13.5px;">${fmtMoney(r.amount)} · ${escapeHTML(r.tag)} <span class="hint" style="margin:0;">· ${r.frequency==="weekly"?"every week":"every month"}</span></div>
+            <div class="hint" style="margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${r.description?escapeHTML(r.description)+" · ":""}since ${formatDate(r.startDate)}</div>
+          </div>
+          <button class="btn-small" data-stop-recurring="${r.id}" style="border-color:var(--red);color:var(--red);flex-shrink:0;">Stop</button>
+        </div>`).join("")}
+    </div>` : ""}
     <div id="expensesResultsContainer">${expensesResultsHTML()}</div>
     <div style="height:20px;"></div>
   `;
@@ -6645,17 +6725,66 @@ function attachExpensesEvents(){
   document.getElementById("addExpenseBtn").addEventListener("click", openAddExpenseModal);
   document.querySelectorAll("[data-remove-expense]").forEach(btn=>{
     btn.addEventListener("click", ()=>{
-      state.expenses = state.expenses.filter(e=>e.id!==btn.dataset.removeExpense);
+      const id = btn.dataset.removeExpense;
+      // Remember recurring occurrences that were deleted, so the generator
+      // doesn't just re-add them on the next run.
+      if(id.indexOf("rec:")===0){
+        if(!state.deletedExpenseIds || typeof state.deletedExpenseIds!=="object") state.deletedExpenseIds = {};
+        state.deletedExpenseIds[id] = true;
+      }
+      state.expenses = state.expenses.filter(e=>e.id!==id);
       saveState();
-      renderExpensesResults();
+      renderView();
     });
   });
+  document.querySelectorAll("[data-stop-recurring]").forEach(btn=>{
+    btn.addEventListener("click", ()=>{
+      const rule = (state.recurringExpenses||[]).find(r=>r.id===btn.dataset.stopRecurring);
+      if(!rule) return;
+      if(!confirm(`Stop this recurring ${fmtMoney(rule.amount)} ${rule.frequency==="weekly"?"weekly":"monthly"} expense? Charges already recorded stay; no new ones will be added.`)) return;
+      state.recurringExpenses = state.recurringExpenses.filter(r=>r.id!==rule.id);
+      saveState();
+      showToast("Recurring expense stopped");
+      renderView();
+    });
+  });
+}
+
+// Turn each active recurring-expense rule into real expense entries for every
+// occurrence from its start date up to today. Each occurrence has a
+// deterministic id (rec:<ruleId>:<date>) so running this repeatedly — on
+// boot, on opening the Expenses tab — never creates duplicates.
+function applyRecurringExpenses(){
+  if(!Array.isArray(state.recurringExpenses)) state.recurringExpenses = [];
+  const todayIso = todayISO();
+  let added = 0;
+  state.recurringExpenses.forEach(rule=>{
+    if(rule.active===false || !rule.startDate) return;
+    for(let k=0; k<2000; k++){
+      // Recompute each occurrence from the start date (not by stepping a
+      // cursor) so monthly dates don't drift over time.
+      const d = new Date(rule.startDate+"T00:00:00");
+      if(rule.frequency==="weekly") d.setDate(d.getDate()+7*k);
+      else d.setMonth(d.getMonth()+k);
+      const occ = localISO(d);
+      if(occ > todayIso) break;
+      const occId = "rec:"+rule.id+":"+occ;
+      if(state.deletedExpenseIds && state.deletedExpenseIds[occId]) continue;
+      if(!state.expenses.some(e=>e.id===occId)){
+        state.expenses.unshift({ id: occId, amount: rule.amount, date: occ, tag: rule.tag,
+          description: rule.description||null, source: "recurring", recurringId: rule.id, fromEmail: null });
+        added++;
+      }
+    }
+  });
+  if(added) saveState();
+  return added;
 }
 
 let addExpenseFormState = null;
 
 function openAddExpenseModal(){
-  addExpenseFormState = { amount:"", date: todayISO(), tag: EXPENSE_TAGS[0], customTag:"", description:"" };
+  addExpenseFormState = { amount:"", date: todayISO(), tag: EXPENSE_TAGS[0], customTag:"", description:"", repeat:"none" };
   renderAddExpenseModal();
 }
 
@@ -6695,8 +6824,17 @@ function renderAddExpenseModal(){
             <label>Description (optional)</label>
             <input type="text" id="ae-description" value="${escapeAttr(f.description)}" placeholder="e.g. Monthly proxy subscription">
           </div>
+          <div class="field">
+            <label>Repeat</label>
+            <select id="ae-repeat">
+              <option value="none" ${f.repeat==="none"?"selected":""}>One-off</option>
+              <option value="weekly" ${f.repeat==="weekly"?"selected":""}>Every week</option>
+              <option value="monthly" ${f.repeat==="monthly"?"selected":""}>Every month</option>
+            </select>
+          </div>
+          ${f.repeat!=="none" ? `<div class="hint" style="margin:-6px 0 0;">Starts on the date above and is added automatically ${f.repeat==="weekly"?"each week":"each month"}. Manage it under Expenses → Recurring.</div>` : ""}
           <div style="height:6px;"></div>
-          <button class="btn-primary block" id="saveExpenseBtn">Save Expense</button>
+          <button class="btn-primary block" id="saveExpenseBtn">${f.repeat==="none"?"Save Expense":"Save Recurring Expense"}</button>
         </div>
       </div>
     </div>
@@ -6706,12 +6844,27 @@ function renderAddExpenseModal(){
   document.getElementById("ae-tag").addEventListener("change", e=>{ f.tag = e.target.value; renderAddExpenseModal(); });
   document.getElementById("ae-date").addEventListener("change", e=>{ f.date = e.target.value; });
   document.getElementById("ae-description").addEventListener("input", e=>{ f.description = e.target.value; });
+  document.getElementById("ae-repeat").addEventListener("change", e=>{ f.repeat = e.target.value; renderAddExpenseModal(); });
   const customTagInput = document.getElementById("ae-customTag");
   if(customTagInput) customTagInput.addEventListener("input", e=>{ f.customTag = e.target.value; });
   document.getElementById("saveExpenseBtn").addEventListener("click", ()=>{
     const amount = parseFloat(f.amount);
     if(isNaN(amount) || amount<=0){ showToast("Enter a valid amount", "close"); return; }
     const tag = f.tag==="Other" && f.customTag.trim() ? f.customTag.trim() : f.tag;
+    if(f.repeat && f.repeat!=="none"){
+      // Store a rule and generate its occurrences up to today; no separate
+      // one-off is added, since the first occurrence covers the start date.
+      state.recurringExpenses.push({
+        id: uid(), amount, tag, description: f.description.trim() || null,
+        frequency: f.repeat, startDate: f.date, active: true, created: todayISO()
+      });
+      const n = applyRecurringExpenses();
+      saveState();
+      document.getElementById("modalRoot").innerHTML = "";
+      if(ui.tab==="expenses") renderExpensesResults();
+      showToast(`Recurring expense added — ${n} charge${n===1?"":"s"} so far`);
+      return;
+    }
     state.expenses.unshift({
       id: uid(), amount, date: f.date, tag, description: f.description.trim() || null,
       source: "manual", fromEmail: null
@@ -9889,6 +10042,7 @@ function bootApp(){
   initUpdater();
   refreshAccountInfo(); // loads email account status regardless of active tab, so auto-sync can start
   if(dedupePendingSales()) saveState();
+  applyRecurringExpenses();
   ebayRefreshStatus().then(()=>startEbaySync());
   if(state.__pkcBackfillCount){
     const n = state.__pkcBackfillCount;
