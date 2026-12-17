@@ -88,7 +88,9 @@ sale" emails).
   Scotland (Scotland has its own bands; the others share the UK bands). The
   page asks until you choose, assuming England meanwhile.
 - "Recommended to put aside for tax" for the UK tax year with your region's
-  bands, Personal Allowance taper, Class 4 NI, your PAYE income, the £1,000 trading
+  bands, Personal Allowance taper, **tax already paid through PAYE** (from your
+  P45/P60 — overpaid PAYE after leaving a job comes off the bill, or shows as a
+  refund), Class 4 NI, your PAYE income, the £1,000 trading
   allowance when better, and payments-on-account guidance.
 - Revenue, COGS, gross/net profit, fees, postage, expenses, cash-basis profit,
   stock value and money committed, by year / tax quarter / tax month, with

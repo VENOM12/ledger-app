@@ -146,28 +146,39 @@
     return { main: r2(main), additional: r2(add), total: r2(main+add) };
   }
 
-  /* Tax due on trading profit for someone who may also have PAYE income.
-   * PAYE tax is assumed to be fully collected through the payroll, so the
-   * Self Assessment bill for the trade is the EXTRA tax the profit causes:
-   *   tax(PAYE + other + profit) − tax(PAYE + other)
+  /* What the Self Assessment bill will be, worked out the way HMRC does it:
+   *   income tax on ALL the year's income (job pay + other + trading profit)
+   *   − tax already deducted through PAYE
+   *   + Class 4 NI on the trading profit
+   * If the PAYE tax paid isn't known (payeTaxPaid null/undefined), PAYE is
+   * assumed to have been exactly right — i.e. the tax due on the job pay
+   * alone — so the bill is just the extra tax the trading profit causes.
+   * Leaving a job part-way through the year usually means PAYE took too much
+   * (the allowance is spread across 12 months), and that overpayment comes
+   * off the bill; anything left over is a refund.
    */
-  function estimate(cfg, { tradingProfit, employmentIncome, otherIncome }){
+  function estimate(cfg, { tradingProfit, employmentIncome, otherIncome, payeTaxPaid }){
     const profit = clamp0(tradingProfit||0);
     const base = clamp0(employmentIncome||0) + clamp0(otherIncome||0);
     const without = incomeTax(cfg, base);
     const withT = incomeTax(cfg, base + profit);
-    const it = r2(withT.tax - without.tax);
+    const it = r2(withT.tax - without.tax);                 // extra tax caused by trading
     const ni = class4NI(cfg, profit);
-    const total = r2(it + ni.total);
-    // Bands the trading profit actually falls into (for the breakdown).
+    const payeKnown = payeTaxPaid!=null && payeTaxPaid!=="" && !isNaN(Number(payeTaxPaid));
+    const paye = payeKnown ? clamp0(Number(payeTaxPaid)) : without.tax;
+    const payeAdjustment = r2(without.tax - paye);           // + = PAYE took too little, − = too much
+    const net = r2(withT.tax - paye + ni.total);            // Self Assessment balance
+    const total = net > 0 ? net : 0;
+    const refund = net < 0 ? r2(-net) : 0;
     const slices = withT.bands.map(b=>{ const w = without.bands.find(x=>x.name===b.name); return { name: b.name, rate: b.rate, amount: r2(b.amount - (w?w.amount:0)) }; })
       .filter(b=>b.amount>0.004).map(b=>Object.assign(b, { tax: r2(b.amount*b.rate) }));
     const paLost = without.personalAllowance - withT.personalAllowance;
     const marginal = (()=>{ const step = 100; const a = incomeTax(cfg, base+profit+step).tax - withT.tax; return (a + class4NI(cfg, profit+step).total - ni.total)/step; })();
     return {
-      tradingProfit: r2(profit), otherIncome: r2(base), incomeTax: it, class4: ni, total,
-      effectiveRate: profit>0 ? total/profit : 0, marginalRate: marginal,
-      bandsOnProfit: slices, personalAllowanceUsed: withT.personalAllowance, personalAllowanceLostToTaper: paLost,
+      tradingProfit: r2(profit), otherIncome: r2(base), incomeTax: it, class4: ni, total, refund,
+      incomeTaxOnAll: withT.tax, taxDueOnJobAlone: without.tax, payeTaxPaid: r2(paye), payeKnown, payeAdjustment,
+      effectiveRate: profit>0 ? Math.max(0, it + ni.total)/profit : 0, marginalRate: marginal,
+      bandsOnProfit: slices, bandsOnAll: withT.bands, personalAllowanceUsed: withT.personalAllowance, personalAllowanceLostToTaper: paLost,
       paymentsOnAccount: total > 1000 ? r2(total/2) : 0
     };
   }

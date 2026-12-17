@@ -927,7 +927,7 @@ function stockSummaryHTML(){
   let taxCard = "";
   if(window.RestockTax){
     try{ const p = taxPosition(RestockTax.taxYearOf(todayISO()));
-      taxCard = statCard("percent", "Put Aside for Tax", fmtMoney(p.est.total), "var(--magenta)", "var(--magenta-bg)", "Estimated income tax + Class 4 NI on this tax year's trading profit so far.", "tax", escapeHTML(p.cfg.label)+" so far · "+(taxRegionChosen() ? escapeHTML(p.cfg.regionLabel) : "choose your region"));
+      taxCard = statCard("percent", "Put Aside for Tax", fmtMoney(p.est.total), "var(--magenta)", "var(--magenta-bg)", "Estimated income tax + Class 4 NI on this tax year's trading profit so far.", "tax", p.est.refund ? `<span class="pos">≈ ${fmtMoney(p.est.refund)} refund due</span> · ${escapeHTML(p.cfg.label)}` : escapeHTML(p.cfg.label)+" so far · "+(taxRegionChosen() ? escapeHTML(p.cfg.regionLabel) : "choose your region"));
     }catch(e){}
   }
   const mSub = m.pricedCount ? `<span class="${m.profit>=0?'pos':'neg'}">${m.profit>=0?"+":""}${fmtMoney(m.profit)}</span> unrealised · ${m.pricedCount}/${m.liveCount} priced` : "Shows once products have sold";
@@ -6480,8 +6480,9 @@ function taxPosition(key){
   const tp = RestockTax.taxableProfit(fin, t.basis, cfg);
   const other = RestockTax.taxableProfit(fin, t.basis==="cash" ? "traditional" : "cash", cfg);
   const inc = taxIncomeFor(key);
-  const est = RestockTax.estimate(cfg, { tradingProfit: tp.profit, employmentIncome: inc.employment, otherIncome: inc.other });
-  const estOther = RestockTax.estimate(cfg, { tradingProfit: other.profit, employmentIncome: inc.employment, otherIncome: inc.other });
+  const payeTaxPaid = inc.payeTax==null || inc.payeTax==="" ? null : inc.payeTax;
+  const est = RestockTax.estimate(cfg, { tradingProfit: tp.profit, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid });
+  const estOther = RestockTax.estimate(cfg, { tradingProfit: other.profit, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid });
   const partial = end < rg.end;
   return { key, cfg, range: rg, end, partial, fin, tp, other, est, estOther, inc };
 }
@@ -6557,17 +6558,24 @@ function taxHTML(){
         <div class="hint" style="margin:6px 0 0;">Estimate, not your actual bill. Worked out on the <strong>${basisName}</strong> from a trading profit of <span class="mono">${fmtMoney(tp.profit)}</span>${tp.useAllowance ? " (using the £"+cfg.tradingAllowance.toLocaleString()+" trading allowance, which beats your actual costs)" : ""}${pos.inc.employment||pos.inc.other ? `, on top of <span class="mono">${fmtMoney(pos.inc.employment+pos.inc.other)}</span> other income` : ""}.</div>
         ${tp.useAllowance && tp.incomeBelowAllowance && tp.income>0 ? `<div class="hint" style="margin:6px 0 0;color:var(--green);">Sales so far (${fmtMoney(tp.income)}) are within the £${cfg.tradingAllowance.toLocaleString()} trading allowance, so no tax is due on them unless your costs are higher.</div>` : ""}
         ${tp.loss ? `<div class="hint" style="margin:6px 0 0;color:var(--gold);">Trading loss of ${fmtMoney(tp.loss)} on this basis so far — nothing to put aside yet.</div>` : ""}
+        ${est.refund ? `<div class="hint" style="margin:8px 0 0;color:var(--green);">You've paid <strong>${fmtMoney(est.refund)} more</strong> through PAYE than the tax on everything so far — that should come back to you as a refund when you file (or off a later bill).</div>` : ""}
+        ${est.payeKnown && est.payeAdjustment < -0.005 && !est.refund ? `<div class="hint" style="margin:8px 0 0;">Your job took ${fmtMoney(-est.payeAdjustment)} more tax than your job pay needed (common when you leave part-way through the year) — that's already been taken off this figure.</div>` : ""}
+        ${(pos.inc.employment>0) && !est.payeKnown ? `<div class="hint" style="margin:8px 0 0;color:var(--gold);">Add the tax already taken from your job (on your P45 or P60) in the settings below — without it, Restock assumes your PAYE was exactly right.</div>` : ""}
         ${est.paymentsOnAccount ? `<div class="hint" style="margin:8px 0 0;">Because this is over £1,000, HMRC will usually also ask for two <strong>payments on account</strong> of about <span class="mono">${fmtMoney(est.paymentsOnAccount)}</span> each towards next year (unless most of your tax is taken through PAYE). In a first year that can mean about <span class="mono">${fmtMoney(est.total+est.paymentsOnAccount)}</span> due on 31 January.</div>` : ""}
       </div>
       <div class="tax-break">
+        ${est.payeKnown ? `
+        <div class="tb-row"><span>Income tax on all your income (${fmtMoney(est.otherIncome + est.tradingProfit)})</span><span class="mono">${fmtMoney(est.incomeTaxOnAll)}</span></div>
+        ${est.bandsOnAll.map(b=>`<div class="tb-row sub"><span>${b.name} rate ${pct(b.rate)} on ${fmtMoney(b.amount)}</span><span class="mono">${fmtMoney(b.tax)}</span></div>`).join("")}
+        <div class="tb-row"><span>Less tax already paid through PAYE</span><span class="mono pos">−${fmtMoney(est.payeTaxPaid)}</span></div>` : `
         <div class="tb-row"><span>Income tax on trading profit</span><span class="mono">${fmtMoney(est.incomeTax)}</span></div>
-        ${est.bandsOnProfit.map(b=>`<div class="tb-row sub"><span>${b.name} rate ${pct(b.rate)} on ${fmtMoney(b.amount)}</span><span class="mono">${fmtMoney(b.tax)}</span></div>`).join("")}
+        ${est.bandsOnProfit.map(b=>`<div class="tb-row sub"><span>${b.name} rate ${pct(b.rate)} on ${fmtMoney(b.amount)}</span><span class="mono">${fmtMoney(b.tax)}</span></div>`).join("")}`}
         ${est.personalAllowanceLostToTaper ? `<div class="tb-row sub"><span>Personal Allowance reduced by ${fmtMoney(est.personalAllowanceLostToTaper)} (income over £100k)</span><span></span></div>` : ""}
         <div class="tb-row"><span>Class 4 National Insurance</span><span class="mono">${fmtMoney(est.class4.total)}</span></div>
         <div class="tb-row sub"><span>6% band / 2% band</span><span class="mono">${fmtMoney(est.class4.main)} / ${fmtMoney(est.class4.additional)}</span></div>
-        <div class="tb-row total"><span>Total</span><span class="mono">${fmtMoney(est.total)}</span></div>
+        <div class="tb-row total"><span>${est.refund ? "Estimated refund" : "Total to put aside"}</span><span class="mono ${est.refund?"pos":""}">${fmtMoney(est.refund || est.total)}</span></div>
         <div class="tb-row sub"><span>Effective rate on profit · next £ taxed at</span><span class="mono">${pct(est.effectiveRate)} · ${pct(est.marginalRate)}</span></div>
-        <div class="tb-row sub"><span>On the ${t.basis==="cash"?"traditional":"cash"} basis it would be</span><span class="mono">${fmtMoney(pos.estOther.total)}</span></div>
+        <div class="tb-row sub"><span>On the ${t.basis==="cash"?"traditional":"cash"} basis it would be</span><span class="mono">${pos.estOther.refund ? fmtMoney(pos.estOther.refund)+" refund" : fmtMoney(pos.estOther.total)}</span></div>
       </div>
     </div>
 
@@ -6636,7 +6644,8 @@ function taxHTML(){
           <select id="taxRegion">${!taxRegionChosen() ? `<option value="" selected>Choose…</option>` : ""}${TAX_REGION_ORDER.map(r=>`<option value="${r}" ${taxSettings().region===r?"selected":""}>${RestockTax.REGIONS[r].label}</option>`).join("")}</select></div>
         <div class="field"><label>Accounting basis</label>
           <select id="taxBasis"><option value="cash" ${t.basis==="cash"?"selected":""}>Cash basis (HMRC default)</option><option value="traditional" ${t.basis==="traditional"?"selected":""}>Traditional (accruals)</option></select></div>
-        <div class="field"><label>PAYE employment income ${cfg.label}</label><input type="number" step="0.01" id="taxEmp" value="${pos.inc.employment||""}" placeholder="0"></div>
+        <div class="field"><label>Pay from a job (PAYE) ${cfg.label}</label><input type="number" step="0.01" id="taxEmp" value="${pos.inc.employment||""}" placeholder="0"><div class="hint" style="margin:4px 0 0;">"Pay to date" on your P45 or P60</div></div>
+        <div class="field"><label>Tax already paid through PAYE ${cfg.label}</label><input type="number" step="0.01" id="taxPayeTax" value="${pos.inc.payeTax!=null && pos.inc.payeTax!=="" ? pos.inc.payeTax : ""}" placeholder="0.00"><div class="hint" style="margin:4px 0 0;">"Tax to date" on your P45 or P60. Leave blank if you don't know.</div></div>
         <div class="field"><label>Other taxable income ${cfg.label}</label><input type="number" step="0.01" id="taxOther" value="${pos.inc.other||""}" placeholder="0"></div>
       </div>
       <div class="field" style="margin-bottom:8px;"><label>Expense tags that are NOT business costs (left out of profit)</label>
@@ -6652,7 +6661,7 @@ function taxHTML(){
       <ul>
         <li>These are <strong>estimates</strong> to help you save. Your real bill is whatever your Self Assessment return says.</li>
         <li>${escapeHTML(cfg.regionLabel)} income tax bands for ${escapeHTML(cfg.label)} (${cfg.bands.map(b=>b.name+" "+pct(b.rate)).join(", ")}), Personal Allowance ${fmtMoney(cfg.personalAllowance)} (reduced by £1 for every £2 over ${fmtMoney(cfg.paTaperFrom)}), Class 4 NI ${pct(cfg.class4.main)} from ${fmtMoney(cfg.class4.lower)} to ${fmtMoney(cfg.class4.upper)} then ${pct(cfg.class4.additional)}. Source: ${escapeHTML(cfg.source)}${cfg.overridden?" — with your edits":""}.</li>
-        <li>Class 2 NI isn't compulsory any more, so it's left out. Your PAYE tax is assumed to be collected correctly by your employer; only the extra tax your trading profit causes is counted.</li>
+        <li>Class 2 NI isn't compulsory any more, so it's left out. If you enter the tax already taken from your job, the bill is worked out the way HMRC does it: tax on all your income, minus what PAYE already took (so overpaid PAYE, e.g. after leaving a job, comes off). If you leave it blank, your PAYE is assumed to have been exactly right.</li>
         <li><strong>Cash basis</strong> (HMRC's default for sole traders): stock is a cost when you pay for it. <strong>Traditional</strong>: only the cost of what sold counts; unsold stock stays as stock. Stock is never counted as both an expense and cost of goods sold.</li>
         <li>Stock counts as bought on its purchase date. Cancelled orders and preorders that haven't been charged (Pokémon Center charges on dispatch) are left out. Imports that haven't arrived count at their landed cost on their order date.</li>
         <li>Revenue is the sale price less refunds. eBay's "Sold" amount already excludes postage paid by the buyer and buyer protection. Cancelled eBay sales are removed entirely.</li>
@@ -6700,6 +6709,8 @@ function attachTaxEvents(){
   const setInc = (field, el)=>el && el.addEventListener("change", ()=>{ const k = taxUI.year; const cur = Object.assign({ employment:0, other:0 }, t.incomeByYear[k]||{}); cur[field] = Math.max(0, parseFloat(el.value)||0); t.incomeByYear[k] = cur; rerender(); });
   setInc("employment", document.getElementById("taxEmp"));
   setInc("other", document.getElementById("taxOther"));
+  const pt = document.getElementById("taxPayeTax");
+  if(pt) pt.addEventListener("change", ()=>{ const k = taxUI.year; const cur = Object.assign({ employment:0, other:0 }, t.incomeByYear[k]||{}); cur.payeTax = pt.value==="" ? null : Math.max(0, parseFloat(pt.value)||0); t.incomeByYear[k] = cur; rerender(); });
   const cash = document.getElementById("taxCash");
   if(cash) cash.addEventListener("change", ()=>{ t.cashBalance = cash.value==="" ? null : parseFloat(cash.value); rerender(); });
   document.querySelectorAll("[data-tax-excl]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxExcl; t.excludedTags = t.excludedTags.filter(x=>x!==tag); if(c.checked) t.excludedTags.push(tag); rerender(); }));
@@ -6747,7 +6758,7 @@ function exportTaxYearCSV(){
     ["Postage", fin.postage], ["Other allowable expenses", fin.otherExpenses], ["Expenses left out (not allowable)", fin.nonAllowableExpenses],
     ["Net profit (traditional)", fin.netProfit], ["Stock purchases paid", fin.purchases], ["Cash-basis profit", fin.cashProfit],
     ["Trading allowance used", tp.useAllowance ? "Yes" : "No"], ["Taxable trading profit", tp.profit],
-    ["PAYE employment income", pos.inc.employment||0], ["Other taxable income", pos.inc.other||0],
+    ["PAYE employment income", pos.inc.employment||0], ["Tax already paid through PAYE", est.payeKnown ? est.payeTaxPaid : "not entered (assumed correct)"], ["Income tax on all income", est.incomeTaxOnAll], ["Estimated refund", est.refund], ["Other taxable income", pos.inc.other||0],
     ["Estimated income tax on trading profit", est.incomeTax], ["Estimated Class 4 NI", est.class4.total],
     ["Estimated total to put aside", est.total], ["Stock on hand at cost (now)", fin.inventoryValue],
     ["Rates source", cfg.source + (cfg.overridden ? " (edited)" : "")]
