@@ -1,11 +1,5 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('licenseAPI', {
-  getStatus: () => ipcRenderer.invoke('license:getStatus'),
-  activate: (licenseKey) => ipcRenderer.invoke('license:activate', { licenseKey }),
-  revalidate: () => ipcRenderer.invoke('license:revalidate')
-});
-
 contextBridge.exposeInMainWorld('shellAPI', {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url)
 });
@@ -14,18 +8,6 @@ contextBridge.exposeInMainWorld('taxRecordsAPI', {
   saveManualEntry: (opts) => ipcRenderer.invoke('taxRecords:saveManualEntry', opts),
   deleteManualEntry: (filePath) => ipcRenderer.invoke('taxRecords:deleteManualEntry', filePath),
   openFolder: () => ipcRenderer.invoke('taxRecords:openFolder')
-});
-
-contextBridge.exposeInMainWorld('marketAPI', {
-  getConfig: () => ipcRenderer.invoke('market:getConfig'),
-  saveConfig: (cfg) => ipcRenderer.invoke('market:saveConfig', cfg),
-  clearConfig: () => ipcRenderer.invoke('market:clearConfig'),
-  lookup: (query) => ipcRenderer.invoke('market:lookup', { query }),
-  sellerStatus: () => ipcRenderer.invoke('ebaySeller:status'),
-  sellerSaveRuName: (ruName) => ipcRenderer.invoke('ebaySeller:saveRuName', { ruName }),
-  sellerConnect: () => ipcRenderer.invoke('ebaySeller:connect'),
-  sellerDisconnect: () => ipcRenderer.invoke('ebaySeller:disconnect'),
-  sellerOrders: (since) => ipcRenderer.invoke('ebaySeller:orders', { since })
 });
 
 contextBridge.exposeInMainWorld('emailAPI', {

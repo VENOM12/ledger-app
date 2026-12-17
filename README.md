@@ -23,7 +23,92 @@ npm run dist
 ```
 Look in the `release` folder for `Ledger Setup 1.0.0.exe`.
 
-## What's new in this version
+## v1.2.0 — new layout, automatic sale matching, Tax & Finance, categories
+
+**New layout**
+- Slim icon rail on the left (hover for labels, badges for things to review),
+  and an app bar on every page with the page title, a live summary line,
+  **Ctrl+K search** (jump to any page, product or action), email-sync status
+  (click to sync), a quick **Add stock** button and currency.
+- Neutral dark theme with clean numbers; colour only for profit/loss and your
+  accent colour. Dashboard KPI strips, alerts, stock & tax summary, recent
+  purchases, and a **Customise** button to hide sections.
+
+**Categories**
+- A category typed under "Other / new category" is saved and offered from then on
+  (existing custom categories on your items are carried over automatically).
+- **Subcategories** (e.g. Toys › Slime Mart) on Add Stock, Edit, Imports and
+  Create-from-sale, with suggestions of ones you've used. Stock can be filtered
+  by subcategory and the CSV export includes it.
+- **Auto-select**: as you type a product name, the category (and subcategory)
+  is picked for you when it's confident: a subcategory named in the title,
+  similar items you've already filed, or built-in keywords (Pokémon sets, ETB,
+  Nike/Jordan, PS5…). Choosing one yourself always wins. Email-created stock
+  uses the same guess.
+
+**Stock: one row per product, and merging**
+- Batches of the same product show as one row (total left, cost, average
+  cost, profit, "3 batches") — click to expand the batches.
+- Tick products that are really the same (retailers name things differently),
+  click **Merge**, and pick the name to keep. Works on In Stock and Sold Out.
+  Each batch keeps its own price, retailer and date, so profit and tax stay
+  exact. Old names are remembered, so future stock under them joins the
+  merged product. **Undo** appears straight after a merge.
+
+**Share stats image**
+- Dashboard → **Share Stats**: Day / Week / Month / Year with a live preview,
+  **Download** or **Copy image**, and a **Hide £ amounts** switch.
+- Redesigned 1080×1350 image: net profit with change vs the previous period,
+  profit chart, revenue / items sold / spent / return on cost, top 3 sellers.
+
+**Market prices from your own sales**
+- A product's market price is the average of your most recent sales of it
+  (all batches with the same name count; default last 5 sales, preferring the
+  last 120 days; change both under Stock → Market Prices). Set a price on any
+  item to override it. No eBay API.
+
+**eBay sales are matched to stock automatically** (from the "You made the
+sale" emails).
+- The matcher (`matcher.js`) scores the title against your stock using
+  normalised words, abbreviations (ETB, UPC, 3pk…), rare-word weighting, the
+  word eBay cut short, small typos, numbers that must agree and product types
+  that must agree.
+- It records a sale only when it's confident, clearly ahead of the next-best
+  item, and you have enough stock. Multi-unit sales are split across batches,
+  oldest first. It never sells more than you have.
+- Unsure sales wait in **Sold → Detected Sales** with ranked suggestions and
+  reasons. One click confirms, and the listing title is learned for next time.
+- **Sold → Match History** logs every decision with an **Undo**.
+- eBay **cancellation** emails remove the sale and return the stock;
+  **refund** emails reduce the sale's revenue.
+- Sales waiting from before this update get suggestions only.
+
+**Tax & Finance tab** (`tax.js`: plain arithmetic with tests, no AI)
+- Works anywhere in the UK: choose England, Wales, Northern Ireland or
+  Scotland (Scotland has its own bands; the others share the UK bands). The
+  page asks until you choose, assuming England meanwhile.
+- "Recommended to put aside for tax" for the UK tax year with your region's
+  bands, Personal Allowance taper, Class 4 NI, your PAYE income, the £1,000 trading
+  allowance when better, and payments-on-account guidance.
+- Revenue, COGS, gross/net profit, fees, postage, expenses, cash-basis profit,
+  stock value and money committed, by year / tax quarter / tax month, with
+  tax-year history and CSV exports. Cash or traditional basis. Rates for
+  2024/25–2026/27 built in and editable. VAT threshold tracker.
+
+**Removed**
+- The eBay developer API (market-price lookups and seller order sync). Email
+  detection and the eBay orders CSV import still work.
+- Whop licensing: the app opens straight away with no licence key.
+  `whop-config.js` is no longer used or bundled — you can delete it.
+
+**Speed & fixes**
+- Stock, Sold and Expenses lists draw in pages ("Show more").
+- Fixed: a deleted recurring expense could come back after filtering.
+- Fixed: the version label reset to "v1.0" on every screen change.
+
+**Tests:** `npm install --no-save jsdom` once, then `npm test`.
+
+## Earlier changes
 
 - **Fixed repeat "X emails synced" notifications for the same emails.**
   Root cause: IMAP's date search only works at day-granularity (no

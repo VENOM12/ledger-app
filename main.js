@@ -32,8 +32,8 @@ function createWindow() {
     // buttons (with Windows 11 snap-layout hover menu etc.) — just recolored.
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#0D0D16',
-      symbolColor: '#EDEDF5',
+      color: '#09090B',
+      symbolColor: '#A1A1AA',
       height: 40
     },
     webPreferences: {
@@ -125,122 +125,6 @@ ipcMain.handle('app:getVersion', () => app.getVersion());
    Credential Manager / DPAPI on Windows). It never touches
    the renderer or gets written to the app's regular JSON state.
    ========================================================= */
-
-// ---------------- Licensing (Whop activation) ----------------
-//
-// The API key lives in a separate, gitignored file (whop-config.js) so it
-// never ends up in the public GitHub repo — the build still bundles it
-// fine since electron-builder packages whatever's on disk locally,
-// gitignore only affects what gets pushed to GitHub.
-let WHOP_CONFIG = { WHOP_API_KEY: null };
-try { WHOP_CONFIG = require('./whop-config.js'); } catch (e) { /* not configured yet */ }
-
-const REVALIDATE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000; // re-check with Whop once a week
-
-function licenseFilePath() {
-  return path.join(app.getPath('userData'), 'license.json');
-}
-
-function loadLicenseState() {
-  try {
-    const raw = fs.readFileSync(licenseFilePath(), 'utf-8');
-    const data = JSON.parse(raw);
-    if (data.encryptedKey && safeStorage.isEncryptionAvailable()) {
-      data.licenseKey = safeStorage.decryptString(Buffer.from(data.encryptedKey, 'base64'));
-    }
-    return data;
-  } catch (e) {
-    return null;
-  }
-}
-
-function saveLicenseState({ licenseKey, machineId, activated, lastValidatedAt, expiresAt }) {
-  const data = { machineId, activated, lastValidatedAt, expiresAt: expiresAt || null };
-  if (safeStorage.isEncryptionAvailable()) {
-    data.encryptedKey = safeStorage.encryptString(licenseKey).toString('base64');
-  } else {
-    data.licenseKey = licenseKey;
-  }
-  fs.writeFileSync(licenseFilePath(), JSON.stringify(data), 'utf-8');
-}
-
-// A random ID generated once and stored locally — simpler and more
-// privacy-respecting than fingerprinting real hardware, and it still lets
-// Whop bind a key to "this specific install" the same way.
-function getOrCreateMachineId() {
-  const existing = loadLicenseState();
-  if (existing && existing.machineId) return existing.machineId;
-  return crypto.randomUUID();
-}
-
-async function validateWithWhop(licenseKey, machineId) {
-  if (!WHOP_CONFIG.WHOP_API_KEY) {
-    return { ok: false, error: 'config', message: 'This build is missing its Whop configuration. Contact support.' };
-  }
-  try {
-    const resp = await fetch(`https://api.whop.com/api/v2/memberships/${encodeURIComponent(licenseKey)}/validate_license`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${WHOP_CONFIG.WHOP_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ metadata: { machine_id: machineId } })
-    });
-    if (resp.status === 201) {
-      // Whop returns expires_at and renewal_period_end as Unix timestamps
-      // (seconds) — expires_at is the more direct "when this membership
-      // actually ends" field, but isn't always set for an active
-      // subscription, so renewal_period_end is kept as a fallback.
-      let expiresAt = null;
-      try {
-        const body = await resp.json();
-        const raw = body.expires_at || body.renewal_period_end || null;
-        if (raw) expiresAt = new Date(raw * 1000).toISOString().slice(0, 10);
-      } catch (e) { /* body parsing is best-effort — activation still succeeded */ }
-      return { ok: true, expiresAt };
-    }
-    if (resp.status === 400) return { ok: false, error: 'invalid', message: 'That key isn\'t valid, or it\'s already active on a different computer.' };
-    return { ok: false, error: 'unexpected', message: `Unexpected response from the activation server (${resp.status}).` };
-  } catch (e) {
-    return { ok: false, error: 'network', message: 'Couldn\'t reach the activation server — check your internet connection and try again.' };
-  }
-}
-
-ipcMain.handle('license:getStatus', () => {
-  const state = loadLicenseState();
-  if (!state || !state.activated) return { activated: false };
-  const needsRevalidation = !state.lastValidatedAt || (Date.now() - new Date(state.lastValidatedAt).getTime()) > REVALIDATE_INTERVAL_MS;
-  return { activated: true, needsRevalidation, expiresAt: state.expiresAt || null };
-});
-
-ipcMain.handle('license:activate', async (evt, { licenseKey }) => {
-  const key = (licenseKey || '').trim();
-  if (!key) return { ok: false, error: 'Enter a license key.' };
-  const machineId = getOrCreateMachineId();
-  const result = await validateWithWhop(key, machineId);
-  if (result.ok) {
-    saveLicenseState({ licenseKey: key, machineId, activated: true, lastValidatedAt: new Date().toISOString(), expiresAt: result.expiresAt });
-    return { ok: true };
-  }
-  return { ok: false, error: result.message };
-});
-
-ipcMain.handle('license:revalidate', async () => {
-  const state = loadLicenseState();
-  if (!state || !state.activated || !state.licenseKey) return { ok: false, error: 'not_activated' };
-  const result = await validateWithWhop(state.licenseKey, state.machineId);
-  if (result.ok) {
-    saveLicenseState({ licenseKey: state.licenseKey, machineId: state.machineId, activated: true, lastValidatedAt: new Date().toISOString(), expiresAt: result.expiresAt });
-    return { ok: true, expiresAt: result.expiresAt };
-  }
-  if (result.error === 'network' || result.error === 'config' || result.error === 'unexpected') {
-    // Don't lock someone out just because we couldn't reach the server —
-    // only an explicit "invalid" response from Whop revokes access.
-    return { ok: false, error: result.error };
-  }
-  saveLicenseState({ licenseKey: state.licenseKey, machineId: state.machineId, activated: false, lastValidatedAt: new Date().toISOString(), expiresAt: state.expiresAt });
-  return { ok: false, error: result.error, message: result.message };
-});
 
 ipcMain.handle('shell:openExternal', (evt, url) => {
   if (/^https:\/\//i.test(url)) shell.openExternal(url);
@@ -477,7 +361,7 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
   // Diagnostic counters, declared at function scope so they survive past the
   // inner mailbox-lock block where the window/target counts are computed.
   const diag = { windowSize: 0, envFetched: 0, sourced: 0, targets: 0, classified: 0, expenses: 0, smySeen: 0, smyPromo: 0, smyNull: 0, smyOk: 0, smyWindow: 0, smySeenSkip: 0, smyKwFail: 0, smyExcl: 0, excludeCount: 0 };
-  const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|dispatch|despatch|expecting)/i;
+  const KEYWORDS = /(order|invoice|shipped|shipment|delivered|delivery|arriv|tracking|confirmation|receipt|out for delivery|sold|sale|payout|paid|payment received|parcel|collect|cancel|refund|dispatch|despatch|expecting)/i;
 
   try {
     await client.connect();
@@ -671,7 +555,8 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           continue;
         }
 
-        if (blockPromotions && looksPromotional(subject, bodyText, parsed.headers)) {
+        const ebayTransactional = /ebay\./i.test(fromAddr.address || '') && /(you made the sale|cancel|refund)/i.test(subject);
+        if (blockPromotions && !ebayTransactional && looksPromotional(subject, bodyText, parsed.headers)) {
           if (isSmyths) diag.smyPromo++;
           if (messageId) newlySeenIds.push(messageId); // deliberately filtered as promotional — a definitive outcome
           continue;
@@ -974,314 +859,6 @@ function saveEmailToTaxRecords(category, dateISO, retailer, subject, rawSource) 
 }
 
 
-/* =========================================================
-   Market prices (eBay)
-   Uses eBay's official APIs with the user's own developer keys.
-   - Marketplace Insights (actual SOLD prices) is a restricted API: it
-     only works if eBay has approved the user's developer account.
-   - Otherwise falls back to the Browse API, which returns current
-     fixed-price LISTINGS (asking prices, not what they sold for), and
-     the result is labelled that way.
-   The Cert ID (secret) is encrypted with safeStorage and never sent
-   back to the renderer.
-   ========================================================= */
-function marketConfigPath() { return path.join(app.getPath('userData'), 'market-config.json'); }
-
-function loadMarketConfig() {
-  try {
-    const data = JSON.parse(fs.readFileSync(marketConfigPath(), 'utf-8'));
-    if (data.encryptedCert && safeStorage.isEncryptionAvailable()) {
-      data.certId = safeStorage.decryptString(Buffer.from(data.encryptedCert, 'base64'));
-    }
-    return data;
-  } catch (e) { return null; }
-}
-
-function saveMarketConfig({ appId, certId, marketplace }) {
-  const data = { appId, marketplace: marketplace || 'EBAY_GB' };
-  if (safeStorage.isEncryptionAvailable()) data.encryptedCert = safeStorage.encryptString(certId).toString('base64');
-  else data.certId = certId;
-  fs.writeFileSync(marketConfigPath(), JSON.stringify(data), 'utf-8');
-}
-
-// Median after discarding obvious outliers (wrong-product listings, £0.99
-// "auction" starts, bundles) — anything under 40% or over 250% of the raw
-// median is dropped before the final median is taken.
-function summarisePrices(values) {
-  const nums = (values || []).map(Number).filter(n => isFinite(n) && n > 0).sort((a, b) => a - b);
-  if (!nums.length) return null;
-  const med = a => a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2;
-  const raw = med(nums);
-  const kept = nums.filter(n => n >= raw * 0.4 && n <= raw * 2.5);
-  const use = kept.length ? kept : nums;
-  return {
-    median: Math.round(med(use) * 100) / 100,
-    low: use[0], high: use[use.length - 1],
-    count: use.length, dropped: nums.length - use.length
-  };
-}
-
-const marketTokens = {}; // scope -> { token, expires }
-let marketInsightsDenied = false;
-
-async function marketToken(cfg, scope) {
-  const cached = marketTokens[scope];
-  if (cached && cached.expires > Date.now() + 60000) return cached.token;
-  const res = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Authorization': 'Basic ' + Buffer.from(`${cfg.appId}:${cfg.certId}`).toString('base64')
-    },
-    body: `grant_type=client_credentials&scope=${encodeURIComponent(scope)}`
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.access_token) {
-    const err = new Error(json.error_description || json.error || `eBay auth failed (${res.status})`);
-    err.code = json.error || String(res.status);
-    throw err;
-  }
-  marketTokens[scope] = { token: json.access_token, expires: Date.now() + (json.expires_in || 7200) * 1000 };
-  return json.access_token;
-}
-
-async function marketLookup(query) {
-  const cfg = loadMarketConfig();
-  if (!cfg || !cfg.appId || !cfg.certId) return { ok: false, error: 'Add your eBay developer keys first.' };
-  const q = encodeURIComponent(query);
-  const headers = tok => ({ 'Authorization': 'Bearer ' + tok, 'X-EBAY-C-MARKETPLACE-ID': cfg.marketplace || 'EBAY_GB' });
-
-  if (!marketInsightsDenied) {
-    try {
-      const tok = await marketToken(cfg, 'https://api.ebay.com/oauth/api_scope/buy.marketplace.insights');
-      const res = await fetch(`https://api.ebay.com/buy/marketplace_insights/v1_beta/item_sales/search?q=${q}&limit=50`, { headers: headers(tok) });
-      if (res.ok) {
-        const json = await res.json();
-        const sales = (json.itemSales || []).filter(x => x.lastSoldPrice);
-        const cur = sales.length ? sales[0].lastSoldPrice.currency : null;
-        const sum = summarisePrices(sales.filter(x => x.lastSoldPrice.currency === cur).map(x => x.lastSoldPrice.value));
-        if (sum) return { ok: true, source: 'sold', currency: cur, ...sum };
-        // Approved but nothing sold recently — fall through to listings.
-      } else if (res.status === 401 || res.status === 403) {
-        marketInsightsDenied = true;
-      }
-    } catch (e) {
-      // invalid_scope / unauthorized_client = account not approved for Insights.
-      if (e.code === 'invalid_scope' || e.code === 'unauthorized_client' || e.code === 'invalid_client') marketInsightsDenied = e.code !== 'invalid_client';
-      if (e.code === 'invalid_client') return { ok: false, error: 'eBay rejected the App ID / Cert ID — check the keys (use the Production keys).' };
-    }
-  }
-
-  try {
-    const tok = await marketToken(cfg, 'https://api.ebay.com/oauth/api_scope');
-    const res = await fetch(`https://api.ebay.com/buy/browse/v1/item_summary/search?q=${q}&limit=50&filter=${encodeURIComponent('buyingOptions:{FIXED_PRICE}')}`, { headers: headers(tok) });
-    if (!res.ok) return { ok: false, error: `eBay search failed (${res.status})` };
-    const json = await res.json();
-    const list = (json.itemSummaries || []).filter(x => x.price);
-    const cur = list.length ? list[0].price.currency : null;
-    const sum = summarisePrices(list.filter(x => x.price.currency === cur).map(x => x.price.value));
-    if (!sum) return { ok: false, error: 'No matching listings found — try a simpler search term.' };
-    return { ok: true, source: 'listed', currency: cur, ...sum };
-  } catch (e) {
-    return { ok: false, error: e.message || 'Lookup failed' };
-  }
-}
-
-ipcMain.handle('market:getConfig', () => {
-  const c = loadMarketConfig();
-  return { configured: !!(c && c.appId && c.certId), appId: c ? c.appId : '', marketplace: c ? c.marketplace : 'EBAY_GB' };
-});
-ipcMain.handle('market:saveConfig', (evt, { appId, certId, marketplace }) => {
-  try {
-    const existing = loadMarketConfig();
-    const cert = (certId && certId.trim()) || (existing && existing.certId) || '';
-    if (!appId || !appId.trim() || !cert) return { ok: false, error: 'Both the App ID and Cert ID are needed.' };
-    saveMarketConfig({ appId: appId.trim(), certId: cert, marketplace });
-    Object.keys(marketTokens).forEach(k => delete marketTokens[k]);
-    marketInsightsDenied = false;
-    return { ok: true };
-  } catch (e) { return { ok: false, error: e.message }; }
-});
-ipcMain.handle('market:clearConfig', () => {
-  try { fs.unlinkSync(marketConfigPath()); } catch (e) {}
-  Object.keys(marketTokens).forEach(k => delete marketTokens[k]);
-  return { ok: true };
-});
-ipcMain.handle('market:lookup', async (evt, { query }) => {
-  if (!query || !String(query).trim()) return { ok: false, error: 'Nothing to search for.' };
-  return marketLookup(String(query).trim());
-});
-
-
-/* =========================================================
-   eBay seller sync (Sell Fulfillment API)
-   Reads the seller's own paid orders. Each order line carries the
-   seller's custom label (SKU), which is what lets a sale be tied to the
-   exact stock item with certainty instead of guessing from a title.
-   Needs the same developer keys as Market Prices plus a one-time
-   "sign in with eBay" (OAuth) using the seller's RuName.
-   ========================================================= */
-const EBAY_SELL_SCOPE = 'https://api.ebay.com/oauth/api_scope/sell.fulfillment.readonly';
-function sellerPath() { return path.join(app.getPath('userData'), 'ebay-seller.json'); }
-function loadSeller() {
-  try {
-    const d = JSON.parse(fs.readFileSync(sellerPath(), 'utf-8'));
-    if (d.encRefresh && safeStorage.isEncryptionAvailable()) d.refreshToken = safeStorage.decryptString(Buffer.from(d.encRefresh, 'base64'));
-    return d;
-  } catch (e) { return null; }
-}
-function saveSeller(d) {
-  const out = { ruName: d.ruName || '', connectedAt: d.connectedAt || null };
-  if (d.refreshToken) {
-    if (safeStorage.isEncryptionAvailable()) out.encRefresh = safeStorage.encryptString(d.refreshToken).toString('base64');
-    else out.refreshToken = d.refreshToken;
-  }
-  fs.writeFileSync(sellerPath(), JSON.stringify(out), 'utf-8');
-}
-let sellerAccess = null; // { token, expires }
-
-async function sellerTokenRequest(cfg, params) {
-  const res = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Authorization': 'Basic ' + Buffer.from(`${cfg.appId}:${cfg.certId}`).toString('base64')
-    },
-    body: new URLSearchParams(params).toString()
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.access_token) {
-    const err = new Error(json.error_description || json.error || `eBay sign-in failed (${res.status})`);
-    err.code = json.error === 'invalid_grant' ? 'noauth' : (json.error || String(res.status));
-    throw err;
-  }
-  return json;
-}
-
-async function sellerAccessToken() {
-  const cfg = loadMarketConfig();
-  const s = loadSeller();
-  if (!cfg || !cfg.appId || !cfg.certId) throw Object.assign(new Error('Add your eBay App ID and Cert ID first (Market Prices settings).'), { code: 'nokeys' });
-  if (!s || !s.refreshToken) throw Object.assign(new Error('Not connected to eBay yet.'), { code: 'noauth' });
-  if (sellerAccess && sellerAccess.expires > Date.now() + 60000) return sellerAccess.token;
-  const j = await sellerTokenRequest(cfg, { grant_type: 'refresh_token', refresh_token: s.refreshToken, scope: EBAY_SELL_SCOPE });
-  sellerAccess = { token: j.access_token, expires: Date.now() + (j.expires_in || 7200) * 1000 };
-  return sellerAccess.token;
-}
-
-// One eBay order -> the small, flat shape the renderer works with. Money
-// fields come back as strings ("198.88"). lineItemCost is unit price x
-// quantity (eBay's own definition), i.e. the line total.
-function normEbayOrder(o) {
-  const money = x => (x && x.value != null && isFinite(parseFloat(x.value))) ? parseFloat(x.value) : null;
-  const lines = (o.lineItems || []).map(li => ({
-    lineId: li.lineItemId || null,
-    itemId: li.legacyItemId || null,
-    sku: ((li.sku || '') + '').trim() || null,
-    title: li.title || '',
-    qty: parseInt(li.quantity, 10) || 1,
-    lineTotal: money(li.lineItemCost)
-  }));
-  return {
-    orderId: o.orderId,
-    created: o.creationDate || null,
-    modified: o.lastModifiedDate || null,
-    paymentStatus: o.orderPaymentStatus || null,
-    cancelState: (o.cancelStatus && o.cancelStatus.cancelState) || null,
-    buyer: (o.buyer && o.buyer.username) || null,
-    fee: money(o.totalMarketplaceFee) || 0,
-    lines,
-    source: 'api'
-  };
-}
-
-async function fetchSellerOrders(sinceISO) {
-  const token = await sellerAccessToken();
-  const out = [];
-  const limit = 200;
-  let offset = 0;
-  for (let page = 0; page < 25; page++) {
-    const filter = `lastmodifieddate:[${sinceISO}..]`;
-    const url = `https://api.ebay.com/sell/fulfillment/v1/order?filter=${encodeURIComponent(filter)}&limit=${limit}&offset=${offset}`;
-    const res = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' } });
-    const json = await res.json().catch(() => ({}));
-    if (res.status === 401) { sellerAccess = null; throw Object.assign(new Error('eBay rejected the saved sign-in — press Connect eBay again.'), { code: 'noauth' }); }
-    if (res.status === 403) throw Object.assign(new Error('eBay denied access to your orders — reconnect and accept the permission.'), { code: 'noauth' });
-    if (!res.ok) {
-      const e0 = json.errors && json.errors[0];
-      throw new Error((e0 && (e0.longMessage || e0.message)) || `eBay request failed (${res.status})`);
-    }
-    (json.orders || []).forEach(o => { if (o && o.orderId) out.push(normEbayOrder(o)); });
-    offset += limit;
-    if (!json.orders || json.orders.length < limit || offset >= (json.total || 0)) break;
-  }
-  return out;
-}
-
-// Opens eBay's own consent page in a small window. eBay redirects to the
-// seller's "accepted URL" with ?code=...; that redirect is caught here
-// before it loads, so the accepted URL never needs to be a real page.
-function ebaySellerConnect(parent) {
-  return new Promise(resolve => {
-    const cfg = loadMarketConfig();
-    const s = loadSeller() || {};
-    if (!cfg || !cfg.appId || !cfg.certId) return resolve({ ok: false, error: 'Add your eBay App ID and Cert ID first (Market Prices settings).' });
-    if (!s.ruName) return resolve({ ok: false, error: 'Enter your eBay RuName first.' });
-    const authUrl = `https://auth.ebay.com/oauth2/authorize?client_id=${encodeURIComponent(cfg.appId)}&response_type=code&redirect_uri=${encodeURIComponent(s.ruName)}&scope=${encodeURIComponent(EBAY_SELL_SCOPE)}`;
-    const win = new BrowserWindow({
-      width: 540, height: 760, parent: parent || undefined, modal: !!parent, title: 'Connect eBay', autoHideMenuBar: true,
-      webPreferences: { partition: 'persist:ebay-auth', nodeIntegration: false, contextIsolation: true }
-    });
-    let done = false;
-    const finish = r => { if (done) return; done = true; try { win.destroy(); } catch (e) { /* already gone */ } resolve(r); };
-    const exchange = async code => {
-      try {
-        const j = await sellerTokenRequest(cfg, { grant_type: 'authorization_code', code, redirect_uri: s.ruName });
-        if (!j.refresh_token) throw new Error('eBay did not return a long-lived sign-in.');
-        saveSeller({ ruName: s.ruName, refreshToken: j.refresh_token, connectedAt: new Date().toISOString() });
-        sellerAccess = { token: j.access_token, expires: Date.now() + (j.expires_in || 7200) * 1000 };
-        finish({ ok: true });
-      } catch (err) { finish({ ok: false, error: err.message }); }
-    };
-    const inspect = (evt, url) => {
-      let u; try { u = new URL(url); } catch (e) { return; }
-      const code = u.searchParams.get('code');
-      if (code && (/^v\^1/.test(code) || code.length > 40)) { if (evt && evt.preventDefault) evt.preventDefault(); exchange(code); return; }
-      if (u.searchParams.get('error') === 'access_denied') { if (evt && evt.preventDefault) evt.preventDefault(); finish({ ok: false, error: 'eBay sign-in was declined.' }); }
-    };
-    win.webContents.on('will-redirect', inspect);
-    win.webContents.on('will-navigate', inspect);
-    win.webContents.on('did-navigate', (e, url) => inspect(null, url));
-    win.on('closed', () => finish({ ok: false, error: 'Sign-in window closed.', cancelled: true }));
-    win.loadURL(authUrl).catch(() => { /* a blocked redirect surfaces as a load error — handled above */ });
-  });
-}
-
-ipcMain.handle('ebaySeller:status', () => {
-  const cfg = loadMarketConfig();
-  const s = loadSeller();
-  return { hasKeys: !!(cfg && cfg.appId && cfg.certId), ruName: (s && s.ruName) || '', connected: !!(s && s.refreshToken), connectedAt: (s && s.connectedAt) || null };
-});
-ipcMain.handle('ebaySeller:saveRuName', (evt, { ruName }) => {
-  try {
-    const s = loadSeller() || {};
-    const next = (ruName || '').trim();
-    // A different RuName means any earlier sign-in belongs to the old one.
-    saveSeller({ ruName: next, refreshToken: next === s.ruName ? s.refreshToken : null, connectedAt: next === s.ruName ? s.connectedAt : null });
-    if (next !== s.ruName) sellerAccess = null;
-    return { ok: true };
-  } catch (e) { return { ok: false, error: e.message }; }
-});
-ipcMain.handle('ebaySeller:connect', async () => ebaySellerConnect(mainWindow));
-ipcMain.handle('ebaySeller:disconnect', () => {
-  try { const s = loadSeller() || {}; saveSeller({ ruName: s.ruName || '' }); sellerAccess = null; return { ok: true }; }
-  catch (e) { return { ok: false, error: e.message }; }
-});
-ipcMain.handle('ebaySeller:orders', async (evt, { since }) => {
-  try { return { ok: true, orders: await fetchSellerOrders(since) }; }
-  catch (e) { return { ok: false, error: e.message, code: e.code || null }; }
-});
-
 ipcMain.handle('taxRecords:saveManualEntry', (evt, { category, dateISO, title, lines }) => {
   try {
     const year = (dateISO || '').slice(0, 4) || String(new Date().getFullYear());
@@ -1549,7 +1126,22 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // 'confirmed'/'shipped' rules below that it was being logged as a phantom
   // purchase order in the Orders list. Anything from eBay that isn't a sale
   // is ignored outright here, before any of those rules can match it.
-  if (isEbaySender && !ebaySaleSubject) return null;
+  if (isEbaySender && !ebaySaleSubject) {
+    // The one other eBay email that matters: one of YOUR sales being
+    // cancelled or refunded. Requests ("buyer wants to cancel") are not
+    // final and are ignored. Needs the NN-NNNNN-NNNNN order number to act;
+    // the app only touches a sale it actually recorded for that order, so
+    // eBay emails about things you bought can't change anything.
+    const reqLike = /request|requested|wants to cancel|would like to cancel|asked to cancel|open(ed)? a return|return request/i.test(subject);
+    const ebayCancel = !reqLike && /(\bcancell?ed\b|cancellation (?:is )?complete|cancellation confirmed)/i.test(subject);
+    const ebayRefund = !reqLike && /(\brefund(?:ed)?\b)/i.test(subject) && /(you(?:['\u2019]ve| have)? (?:sent|issued|refunded)|refund (?:sent|issued|complete|processed)|\brefunded\b|you refunded)/i.test(subject + '\n' + bodyText.slice(0, 600));
+    if (!ebayCancel && !ebayRefund) return null;
+    const oidM = bodyText.match(/\b(\d{2}-\d{5}-\d{5})\b/) || subject.match(/\b(\d{2}-\d{5}-\d{5})\b/);
+    if (!oidM) return null;
+    const amtM = bodyText.match(/refund(?:ed)?(?:\s+amount|\s+total)?\s*:?[\s\S]{0,30}?[\u00a3$\u20ac]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/i);
+    return { status: 'ebay_reversal', platform: 'eBay', kind: ebayCancel ? 'cancel' : 'refund', ebayOrderId: oidM[1],
+      refundAmount: ebayRefund && amtM ? parseFloat(amtM[1].replace(/,/g, '')) : null, subject, date, fromEmail };
+  }
   let status = null;
   if (isEbaySender ? ebaySaleSubject : /(you sold|item sold|has sold|your listing sold|congratulations.*sold|payment received|you.ve been paid|payout (of|is|available)|funds available)/i.test(hay)) status = 'sold';
   // A cancellation email shares the exact same "Order Details / Order
@@ -1729,10 +1321,11 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     // — the most reliable source of the product name for this platform,
     // used to help pre-suggest the right item in the "Match to Item" step.
     const productMatch = subject.match(/(?:sale for|sold)\s*:?\s*(.+)/i);
-    const productNameHint = productMatch ? productMatch[1].replace(/\.{2,}\s*$/, '').trim() : null;
+    const productNameHint = productMatch ? productMatch[1].replace(/(\.{2,}|\u2026)\s*$/, '').trim() : null;
+    const titleTruncated = productMatch ? /(\.{2,}|\u2026)\s*$/.test(productMatch[1].trim()) : false;
 
     return { status, platform, netAmount, grossAmount, quantitySold, saleOrderNumber, productNameHint, subject, date, fromEmail,
-      ebayOrderId: ebayOrderIdMatch ? ebayOrderIdMatch[1] : null, buyer: buyerMatch ? buyerMatch[1] : null, itemId: itemIdMatch ? itemIdMatch[1] : null, soldDate };
+      ebayOrderId: ebayOrderIdMatch ? ebayOrderIdMatch[1] : null, buyer: buyerMatch ? buyerMatch[1] : null, itemId: itemIdMatch ? itemIdMatch[1] : null, soldDate, titleTruncated };
   }
 
   if (status === 'account_suspended') {

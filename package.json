@@ -1,12 +1,13 @@
 {
   "name": "restock-reseller-tracker",
-  "version": "1.1.42",
+  "version": "1.2.0",
   "description": "Purchase tracking, profit/ROI, and stock management for resellers",
   "main": "main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win"
+    "dist": "electron-builder --win",
+    "test": "node tests/run-all.js"
   },
   "devDependencies": {
     "electron": "^31.0.0",
@@ -29,8 +30,9 @@
       "preload.js",
       "index.html",
       "app.js",
+      "matcher.js",
+      "tax.js",
       "icon.ico",
-      "whop-config.js",
       "node_modules/**/*"
     ],
     "win": {

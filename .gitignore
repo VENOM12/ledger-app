@@ -4,3 +4,6 @@ whop-config.js
 # Dependencies and build output
 node_modules/
 release/
+
+# Real emails used by the tests (contain buyer details)
+tests/fixtures/

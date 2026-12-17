@@ -238,6 +238,7 @@ function migratePkcOrderToEmail(parsed){
 }
 
 function saveState(){
+  _financeCache = null; _productSalesCache = null;
   try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
   catch(e){ console.warn("Could not save data", e); }
 }
@@ -285,11 +286,16 @@ if(!state.dismissedOrderKeys || typeof state.dismissedOrderKeys!=="object") stat
 if(!Array.isArray(state.recurringExpenses)) state.recurringExpenses = [];
 if(!state.deletedExpenseIds || typeof state.deletedExpenseIds!=="object") state.deletedExpenseIds = {};
 if(!Array.isArray(state.autoSaleLog)) state.autoSaleLog = [];
+if(!state.matchAliases || typeof state.matchAliases!=="object") state.matchAliases = {};
+if(!Array.isArray(state.matchHistory)) state.matchHistory = [];
+// Custom categories typed on existing items become saved options.
+if(!Array.isArray(state.customCategories)) state.customCategories = [];
+if(!state.subcategories || typeof state.subcategories!=="object") state.subcategories = {};
+(state.items||[]).concat(state.importItems||[]).forEach(i=>{ const c = (i.category||"").trim(); if(c && !CATEGORIES.includes(c) && c!=="Manual Entries" && !state.customCategories.some(x=>x.toLowerCase()===c.toLowerCase())) state.customCategories.push(c); });
 if(!state.ebaySync) state.ebaySync = { trackFrom: null, lastSync: null, lastError: null };
 if(!state.resync) state.resync = { emailAmt: 30, emailUnit: "days", ebayAmt: 90, ebayUnit: "days" };
 
 let ui = { tab: "dashboard", period: "Month", stockFilter: "In Stock", stockCategoryFilter: "All", search: "", detailItemId: null, chartType: "line" };
-let licenseExpiresAt = null; // shown next to "Saved locally" in the sidebar once known
 
 /* ---------------- Helpers ---------------- */
 
@@ -377,7 +383,9 @@ function preorderSpendPending(item){
   return item.paymentMade === false && !item.isDispatched;
 }
 function costOfSoldUnits(item){ return qtySold(item) * item.purchasePricePerUnit; }
-function saleRevenue(sale){ return sale.salePricePerUnit * sale.quantitySold; } // gross, before fees
+// Gross, before fees, less anything refunded to the buyer (refunds never take it below zero).
+function saleRevenue(sale){ const g = sale.salePricePerUnit * sale.quantitySold; return Math.max(0, g - (sale.refunded||0)); }
+function saleRefund(sale){ return sale.refunded||0; }
 function saleNet(sale){ return saleRevenue(sale) - (sale.fees||0); } // what actually lands in the bank
 function totalRevenue(item){ return item.sales.reduce((s,r)=>s+saleRevenue(r),0); }
 function totalNet(item){ return item.sales.reduce((s,r)=>s+saleNet(r),0); }
@@ -501,70 +509,51 @@ let sidebarCollapsed = localStorage.getItem("restockSidebarCollapsed") === "true
 
 function render(){
   const app = document.getElementById("app");
-  app.classList.toggle("collapsed", sidebarCollapsed);
+  app.classList.remove("collapsed");
+  const ver = updateState && updateState.appVersion ? "v"+updateState.appVersion : "";
   app.innerHTML = `
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="mark">${ICONS.stock}</div>
-        <div class="info">
-          <div class="name">Restock</div>
-          <div class="ver" id="verLabel">v1.0 · desktop</div>
-        </div>
-        <button class="collapse-toggle" id="collapseToggleBtn" title="${sidebarCollapsed ? 'Expand' : 'Collapse'} sidebar">${ICONS.chev}</button>
-      </div>
-      <div class="navlabel">Menu</div>
-      <div class="nav">
+    <aside class="rail">
+      <div class="rail-logo" title="Restock ${escapeAttr(ver)}">${ICONS.stock}</div>
+      <div class="rail-ver" id="verLabel">${escapeHTML(ver)}</div>
+      <nav class="rail-nav">
         ${navBtn("dashboard","dashboard","Dashboard")}
         ${navBtn("analytics","trend","Analytics")}
         ${navBtn("stock","stock","Stock")}
         ${navBtn("orders","cart","Confirmed Orders")}
         ${navBtn("imports","globe","Imports", importsOverdueCount())}
         ${navBtn("sold","tag","Sold", state.pendingSales.length)}
-        ${navBtn("add","plus","Add Stock")}
         ${navBtn("expenses","cash","Expenses")}
-      </div>
-      <div class="navlabel">Tools</div>
-      <div class="nav">
+        ${navBtn("tax","percent","Tax & Finance")}
+      </nav>
+      <div class="rail-sep"></div>
+      <nav class="rail-nav">
         ${navBtn("vcc-tracker","card","Card Tracker")}
         ${navBtn("address-tracker","pin","Address Tracker")}
         ${navBtn("profile-builder","tools","Profile Builder")}
-        ${navBtn("invoices","cash","Invoice Generator")}
-      </div>
-      <div class="sidebar-footer">
-        <div class="status-row"><span class="pulse"></span><span>Saved locally${licenseExpiresAt ? ` · Renews ${formatDate(licenseExpiresAt)}` : ""}</span></div>
-        <div id="updateBannerSlot"></div>
-        <button class="ghost-btn" id="settingsNavBtn">${ICONS.gear}<span>Settings</span></button>
+        ${navBtn("invoices","mail","Invoice Generator")}
+      </nav>
+      <div class="rail-bottom">
+        <button class="rail-btn" id="settingsNavBtn" data-tip="Settings">${ICONS.gear}</button>
       </div>
     </aside>
     <div class="main">
-      <div class="topbar" id="topbar"></div>
+      <header class="appbar" id="topbar"></header>
       <div class="content" id="view"></div>
     </div>
   `;
-
-  document.getElementById("collapseToggleBtn").addEventListener("click", ()=>{
-    sidebarCollapsed = !sidebarCollapsed;
-    localStorage.setItem("restockSidebarCollapsed", sidebarCollapsed);
-    render();
-  });
-
-  // Nav clicks are bound here — once, on the sidebar shell — so they keep
-  // working no matter what's rendered in the content pane (including the
-  // item detail view, which used to strand these bindings).
   document.getElementById("settingsNavBtn").addEventListener("click", openSettings);
   document.querySelectorAll("[data-nav]").forEach(btn=>{
     btn.addEventListener("click", ()=> setTab(btn.dataset.nav));
   });
-
   renderTopbar();
   renderView();
   renderUpdateBanner();
 }
 
 function navBtn(id, iconKey, label, badgeCount){
-  const active = ui.tab===id ? "active" : "";
-  const badge = badgeCount ? `<span class="nav-badge">${badgeCount}</span>` : "";
-  return `<button class="${active}" data-nav="${id}">${ICONS[iconKey]}<span>${label}</span>${badge}</button>`;
+  const active = ui.tab===id && !ui.detailItemId ? " active" : "";
+  const badge = badgeCount ? `<span class="rail-badge">${badgeCount>99?"99+":badgeCount}</span>` : "";
+  return `<button class="rail-btn${active}" data-nav="${id}" data-tip="${escapeAttr(label)}" aria-label="${escapeAttr(label)}">${ICONS[iconKey]}${badge}</button>`;
 }
 
 function setTab(tab){
@@ -573,37 +562,130 @@ function setTab(tab){
   render();
 }
 
+const PAGE_TITLES = { dashboard: "Dashboard", analytics: "Analytics", stock: "Stock", add: "Add Stock", sold: "Sold", orders: "Confirmed Orders", imports: "Imports", expenses: "Expenses", "vcc-tracker": "Card Tracker", "address-tracker": "Address Tracker", "profile-builder": "Profile Builder", "invoices": "Invoice Generator", tax: "Tax & Finance" };
+// One live line under each page title.
+function pageSubtitle(tab){
+  try{
+    if(tab==="stock"){ const inv = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0); const u = inv.reduce((s,i)=>s+qtyRemaining(i),0); return `${inv.length} products · ${u} units · ${fmtMoney(inv.reduce((s,i)=>s+qtyRemaining(i)*i.purchasePricePerUnit,0))} at cost`; }
+    if(tab==="sold"){ const m = todayISO().slice(0,7); let n=0, r=0; state.items.forEach(i=>i.sales.forEach(s=>{ if(String(s.saleDate||"").slice(0,7)===m){ n++; r+=saleRevenue(s); } })); return `${n} sale${n===1?"":"s"} this month · ${fmtMoney(r)}${state.pendingSales.length?` · ${state.pendingSales.length} to review`:""}`; }
+    if(tab==="orders"){ const o = state.pendingOrders.filter(p=>p.status!=="delivered"&&p.status!=="cancelled"); return `${o.length} open order${o.length===1?"":"s"} · ${fmtMoney(o.reduce((s,p)=>s+(p.price||0),0))}`; }
+    if(tab==="imports"){ const o = (state.importItems||[]).filter(d=>!d.delivered); return `${o.length} on the way · ${fmtMoney(importsOutstandingValue())} paid${importsOverdueCount()?` · ${importsOverdueCount()} overdue`:""}`; }
+    if(tab==="expenses"){ const m = todayISO().slice(0,7); const t = (state.expenses||[]).filter(e=>String(e.date||"").slice(0,7)===m).reduce((s,e)=>s+(Number(e.amount)||0),0); return `${fmtMoney(t)} this month`; }
+    if(tab==="tax") return `UK tax year ${window.RestockTax ? RestockTax.taxYearOf(todayISO()).replace("-","/") : ""} · estimates, not your final bill`;
+    if(tab==="analytics") return "How your reselling is trending";
+    if(tab==="add") return "Record something you've bought";
+    if(tab==="vcc-tracker") return "Cards you use for checkouts";
+    if(tab==="address-tracker") return "Delivery addresses";
+    if(tab==="profile-builder") return "Profiles for your tools";
+    if(tab==="invoices") return "Create and send invoices";
+  }catch(e){}
+  return "";
+}
+function syncStatusText(){
+  if(!emailUI.accounts || !emailUI.accounts.length) return { text: "Email not connected", cls: "off" };
+  if(emailUI.syncing) return { text: "Syncing…", cls: "busy" };
+  if(!state.emailLastSync) return { text: "Not synced yet", cls: "off" };
+  const mins = Math.round((Date.now() - new Date(state.emailLastSync).getTime())/60000);
+  return { text: mins<1 ? "Synced just now" : mins<60 ? `Synced ${mins}m ago` : `Synced ${Math.round(mins/60)}h ago`, cls: "ok" };
+}
+
 function renderTopbar(){
   const bar = document.getElementById("topbar");
   if(!bar) return;
-  const titles = { dashboard: "Dashboard", analytics: "Analytics", stock: "Stock", add: "Add Stock", sold: "Sold", orders: "Confirmed Orders", imports: "Imports", expenses: "Expenses", "vcc-tracker": "Card Tracker", "address-tracker": "Address Tracker", "profile-builder": "Profile Builder", "invoices": "Invoice Generator" };
-  let heading;
+  let title, sub;
   if(ui.detailItemId){
     const item = state.items.find(i=>i.id===ui.detailItemId);
-    heading = `<span class="greeting">${item ? escapeHTML(item.name) : "Item"}</span>`;
+    title = item ? escapeHTML(item.name) : "Item";
+    sub = item ? `<button class="crumb" id="crumbStock">Stock</button> › ${escapeHTML(categoryLabel(item))}` : "";
   } else if(ui.tab === "dashboard"){
     const now = new Date();
-    heading = `<span class="greeting">${greetingWord()} <span class="sep">/</span> <span class="sub">${now.toLocaleDateString(undefined,{day:"numeric",month:"long"})}</span> <span class="sep">/</span> <span class="sub mono" id="liveClock">${now.toLocaleTimeString()}</span></span>`;
+    title = greetingWord();
+    sub = `${now.toLocaleDateString(undefined,{weekday:"long", day:"numeric", month:"long"})} · <span id="liveClock">${now.toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})}</span>`;
   } else {
-    heading = `<span class="greeting">${titles[ui.tab]||""}</span>`;
+    title = PAGE_TITLES[ui.tab]||"";
+    sub = escapeHTML(pageSubtitle(ui.tab));
   }
-
+  const ss = syncStatusText();
   bar.innerHTML = `
-    ${heading}
-    <div class="topbar-right">
-      <div class="currency-pill" id="currencyPill">${currencySymbolFor(state.displayCurrency)} ${state.displayCurrency}</div>
+    <div class="appbar-title"><h1>${title}</h1><div class="appbar-sub">${sub}</div></div>
+    <div class="appbar-actions">
+      <button class="search-trigger" id="openPalette">${ICONS.search}<span>Search or jump to…</span><kbd>Ctrl K</kbd></button>
+      <div id="updateBannerSlot"></div>
+      <button class="sync-pill ${ss.cls}" id="syncPill" title="Email sync — click to sync now"><span class="dot"></span>${escapeHTML(ss.text)}</button>
+      <button class="btn-primary appbar-add" id="appbarAdd">${ICONS.plus}<span>Add stock</span></button>
+      <div class="currency-pill" id="currencyPill" title="Currency & settings">${currencySymbolFor(state.displayCurrency)} ${state.displayCurrency}</div>
     </div>
   `;
   document.getElementById("currencyPill").addEventListener("click", openSettings);
+  document.getElementById("openPalette").addEventListener("click", openCommandPalette);
+  document.getElementById("appbarAdd").addEventListener("click", ()=>setTab("add"));
+  document.getElementById("syncPill").addEventListener("click", ()=>{
+    if(!emailUI.accounts || !emailUI.accounts.length){ openSettings(); return; }
+    syncNow(false).then(()=>renderTopbar());
+    setTimeout(renderTopbar, 50);
+  });
+  const cs = document.getElementById("crumbStock");
+  if(cs) cs.addEventListener("click", ()=>setTab("stock"));
+  renderUpdateBanner();
 
   clearInterval(window.__clockTimer);
-  if(ui.tab==="dashboard" && !ui.detailItemId){
-    window.__clockTimer = setInterval(()=>{
-      const el = document.getElementById("liveClock");
-      if(el) el.textContent = new Date().toLocaleTimeString();
-    }, 1000);
-  }
+  window.__clockTimer = setInterval(()=>{
+    const el = document.getElementById("liveClock");
+    if(el) el.textContent = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+    const sp = document.getElementById("syncPill");
+    if(sp){ const s = syncStatusText(); sp.className = "sync-pill "+s.cls; sp.innerHTML = `<span class="dot"></span>${escapeHTML(s.text)}`; }
+  }, 15000);
 }
+
+/* ---- Command palette (Ctrl+K): jump to any page, item or action ---- */
+let paletteState = { q: "", sel: 0 };
+function paletteResults(q){
+  q = q.trim().toLowerCase();
+  const out = [];
+  const pages = Object.keys(PAGE_TITLES).map(k=>({ kind: "Page", label: PAGE_TITLES[k], run: ()=>setTab(k) }));
+  const actions = [
+    { kind: "Action", label: "Add stock", run: ()=>setTab("add") },
+    { kind: "Action", label: "Add expense", run: ()=>{ setTab("expenses"); setTimeout(()=>{ const b = document.getElementById("addExpenseBtn"); if(b) b.click(); }, 30); } },
+    { kind: "Action", label: "Sync email now", run: ()=>{ if(emailUI.accounts && emailUI.accounts.length) syncNow(false); else openSettings(); } },
+    { kind: "Action", label: "Review detected sales", run: ()=>{ soldUI.subTab = "detected"; setTab("sold"); } },
+    { kind: "Action", label: "Settings", run: ()=>openSettings() }
+  ];
+  const match = s => !q || s.toLowerCase().includes(q);
+  pages.concat(actions).forEach(r=>{ if(match(r.label)) out.push(r); });
+  if(q){
+    const seen = new Set();
+    state.items.filter(i=>!i.isCancelled && (i.name.toLowerCase().includes(q) || categoryLabel(i).toLowerCase().includes(q) || (i.sku||"").toLowerCase().includes(q)))
+      .slice(0, 40).forEach(i=>{ const k = productKey(i.name); if(seen.has(k) || seen.size>=8) return; seen.add(k);
+        out.push({ kind: "Item", label: i.name, hint: `${categoryLabel(i)} · ${Math.max(0,qtyRemaining(i))} left`, run: ()=>{ ui.detailItemId = i.id; render(); } }); });
+  }
+  return out.slice(0, 14);
+}
+function openCommandPalette(){
+  paletteState = { q: "", sel: 0 };
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `<div class="modal-backdrop open palette-backdrop" id="paletteBackdrop"><div class="palette">
+    <div class="palette-input">${ICONS.search}<input type="text" id="paletteInput" placeholder="Search pages, stock and actions…" autocomplete="off"><kbd>Esc</kbd></div>
+    <div class="palette-list" id="paletteList"></div></div></div>`;
+  const input = document.getElementById("paletteInput");
+  const draw = ()=>{
+    const res = paletteResults(paletteState.q);
+    paletteState.sel = Math.min(paletteState.sel, Math.max(0, res.length-1));
+    document.getElementById("paletteList").innerHTML = res.length ? res.map((r,ix)=>`<button class="palette-row${ix===paletteState.sel?" sel":""}" data-ix="${ix}"><span class="pk">${r.kind}</span><span class="pl">${escapeHTML(r.label)}</span>${r.hint?`<span class="ph">${escapeHTML(r.hint)}</span>`:""}</button>`).join("") : `<div class="palette-empty">Nothing found</div>`;
+    document.querySelectorAll(".palette-row").forEach(b=>b.addEventListener("click", ()=>{ const r = res[+b.dataset.ix]; root.innerHTML = ""; r.run(); }));
+    return res;
+  };
+  let res = draw();
+  input.addEventListener("input", ()=>{ paletteState.q = input.value; paletteState.sel = 0; res = draw(); });
+  input.addEventListener("keydown", e=>{
+    if(e.key==="ArrowDown"){ e.preventDefault(); paletteState.sel = Math.min(res.length-1, paletteState.sel+1); res = draw(); }
+    else if(e.key==="ArrowUp"){ e.preventDefault(); paletteState.sel = Math.max(0, paletteState.sel-1); res = draw(); }
+    else if(e.key==="Enter"){ const r = res[paletteState.sel]; if(r){ root.innerHTML = ""; r.run(); } }
+  });
+  input.focus();
+}
+document.addEventListener("keydown", e=>{
+  if((e.ctrlKey || e.metaKey) && (e.key==="k" || e.key==="K")){ e.preventDefault(); openCommandPalette(); }
+});
 
 function currencySymbolFor(code){
   try{ return (0).toLocaleString(undefined,{style:"currency",currency:code,minimumFractionDigits:0,maximumFractionDigits:0}).replace(/\d/g,"").trim(); }
@@ -617,6 +699,7 @@ function greetingWord(){
 }
 
 function renderView(){
+  _financeCache = null; _productSalesCache = null;
   const view = document.getElementById("view");
   if(!view) return;
   const existingTooltip = document.getElementById("chartTooltip");
@@ -630,10 +713,14 @@ function renderView(){
   else if(ui.tab==="imports"){ view.innerHTML = importsHTML(); attachImportsEvents(); }
   else if(ui.tab==="sold"){ view.innerHTML = soldHTML(); attachSoldEvents(); }
   else if(ui.tab==="expenses"){ view.innerHTML = expensesHTML(); attachExpensesEvents(); }
+  else if(ui.tab==="tax"){ view.innerHTML = taxHTML(); attachTaxEvents(); }
   else if(ui.tab==="vcc-tracker"){ view.innerHTML = vccTrackerHTML(); attachVccTrackerEvents(); }
   else if(ui.tab==="address-tracker"){ view.innerHTML = addressTrackerHTML(); attachAddressTrackerEvents(); }
   else if(ui.tab==="profile-builder"){ view.innerHTML = profileBuilderHTML(); attachProfileBuilderEvents(); }
   else if(ui.tab==="invoices"){ view.innerHTML = invoiceGeneratorHTML(); attachInvoiceGeneratorEvents(); }
+  // keep the live subtitle under the page title current
+  const sub = document.querySelector(".appbar-sub");
+  if(sub && !ui.detailItemId && ui.tab!=="dashboard") sub.textContent = pageSubtitle(ui.tab);
 }
 
 /* ============================================================
@@ -726,8 +813,9 @@ function dashboardHTML(){
   const activeStock = liveItems.reduce((s,i)=>s+qtyRemaining(i),0);
 
   const groups = {};
-  state.items.filter(i=>qtySold(i)>0).forEach(i=>{ (groups[i.name] = groups[i.name]||[]).push(i); });
-  const topItems = Object.entries(groups).map(([name, group])=>{
+  state.items.filter(i=>qtySold(i)>0).forEach(i=>{ const k = productKey(i.name); (groups[k] = groups[k]||[]).push(i); });
+  const topItems = Object.entries(groups).map(([k, group])=>{
+    const name = group[0].name;
     const p = group.reduce((s,i)=>s+profit(i),0);
     const cost = group.reduce((s,i)=>s+costOfSoldUnits(i),0);
     const units = group.reduce((s,i)=>s+qtySold(i),0);
@@ -744,10 +832,12 @@ function dashboardHTML(){
       <div class="segmented">
         ${periods.map(p=>`<button class="${ui.period===p?'active':''}" data-period="${p}">${p==="All Time"?"All":p}</button>`).join("")}
       </div>
-      <button class="btn-small" id="shareDailyStatsBtn" style="margin-left:auto;">${ICONS.download} Share Today's Stats</button>
+      <button class="btn-small" id="dashCustomiseBtn" style="margin-left:auto;">${ICONS.gear} Customise</button>
+      <button class="btn-small" id="shareDailyStatsBtn">${ICONS.download} Share Stats</button>
     </div>
+    ${dashPref("alerts") ? dashAlertsHTML() : ""}
 
-    <div class="stat-grid">
+    <div class="card kpi-strip">
       ${statCard("cart", `Total Spent ${periodQualifier(ui.period)}`, fmtMoney(totalSpent), "var(--blue)", "var(--blue-bg)")}
       ${statCard("trend", `Total Profit ${periodQualifier(ui.period)}`, fmtMoney(totalProfit), totalProfit>=0?"var(--green)":"var(--red)", totalProfit>=0?"var(--green-bg)":"var(--red-bg)")}
       ${statCard("percent", `Margin ${periodQualifier(ui.period)}`, fmtPct(marginVal), marginVal>=0?"var(--green)":"var(--red)", marginVal>=0?"var(--green-bg)":"var(--red-bg)")}
@@ -755,9 +845,9 @@ function dashboardHTML(){
       ${statCard("cart", `Expenses ${periodQualifier(ui.period)}`, fmtMoney(totalExpenses), "var(--red)", "var(--red-bg)")}
     </div>
 
- ${marketDashboardHTML()}
+    ${dashPref("stock") ? stockSummaryHTML() : ""}
 
-    <div class="dash-grid" style="margin-top:14px;">
+    ${dashPref("chart") ? `<div class="dash-grid" style="margin-top:14px;">
       <div class="card panel">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:2px;">
           <div class="panel-title" style="margin-bottom:0;">Profit — ${periodQualifier(ui.period)}</div>
@@ -772,41 +862,22 @@ function dashboardHTML(){
         <div class="panel-title">Recent Sales</div>
         ${recentSalesPanelHTML()}
       </div>
-    </div>
-
-    <div class="mini-grid">
+    </div>` : ""}
+    ${dashPref("purchases") || dashPref("top") ? `<div class="dash-grid dash-bottom">
+      ${dashPref("purchases") ? `<div class="card panel"><div class="panel-title" style="display:flex;justify-content:space-between;">Recent Purchases <button class="link-btn" data-goto="stock">View stock →</button></div>${recentPurchasesPanelHTML()}</div>` : ""}
+      ${dashPref("top") ? `<div class="card panel"><div class="panel-title">Most Profitable</div>${topItems.length===0 ? `<div class="hint">Sell some stock to see your top performers here.</div>` : `<div class="list-rows">${topItems.slice(0,5).map((t,i)=>`
+        <div class="list-row" style="cursor:default;">
+          <span class="rank-chip" style="background:${i===0?"var(--gold)":i===1?"#A9AFA9":i===2?"#C08344":"var(--card-2)"};color:${i<3?"#0A0A12":"var(--text-dim)"};">${i+1}</span>
+          <div style="flex:1;min-width:0;"><div class="lr-title">${escapeHTML(t.name)}</div><div class="hint" style="margin:1px 0 0;">${t.units} sold · ${fmtPct(t.roi)} ROI</div></div>
+          <div class="pos" style="font-weight:650;">${fmtMoney(t.profit)}</div>
+        </div>`).join("")}</div>`}</div>` : ""}
+    </div>` : ""}
+    ${dashPref("quick") ? `<div class="mini-grid">
       ${miniCard("mail",deliveriesDueLabel, ""+deliveriesDueCount, "var(--violet)","var(--violet-bg)")}
       ${miniCard("percent","Sell-Through", sellThrough.toFixed(0)+"%", "var(--green)","var(--green-bg)")}
       ${miniCard("layers","Products In-Stock", ""+activeStock, "var(--gold)","var(--gold-bg)")}
       ${miniCard("mail","Confirmed Orders", ""+pendingDeliveryCount, "var(--magenta)","var(--magenta-bg)")}
-      ${importsOutstandingValue()>0 ? miniCard("globe","Imports On The Way", fmtMoney(importsOutstandingValue()), "var(--violet)","var(--violet-bg)") : ""}
-    </div>
-
-    <div class="section-title">Most Profitable Items</div>
-    ${topItems.length===0 ? `
-      <div class="card" style="padding:30px;text-align:center;color:var(--text-mute);font-size:13px;">Sell some stock to see your top performers here.</div>
-    ` : `
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead><tr><th>#</th><th>Item</th><th>Category</th><th>Units Sold</th><th>ROI</th><th style="text-align:right;">Profit</th></tr></thead>
-          <tbody>
-            ${topItems.map((t,i)=>{
-              const style = CAT_STYLES[t.category]||CAT_STYLES.Other;
-              const chipBg = i===0?"var(--gold)":i===1?"#A9AFA9":i===2?"#C08344":"var(--card-2)";
-              const chipColor = i<3 ? "#0A0A12" : "var(--text-dim)";
-              return `<tr>
-                <td><span class="rank-chip" style="background:${chipBg};color:${chipColor};">${i+1}</span></td>
-                <td>${escapeHTML(t.name)}</td>
-                <td><span style="color:${style.fg};font-size:12px;font-weight:600;">${escapeHTML(t.category)}</span></td>
-                <td class="mono dim">${t.units}</td>
-                <td class="mono ${t.roi>=0?'pos':'neg'}">${fmtPct(t.roi)}</td>
-                <td class="mono pos" style="text-align:right;">${fmtMoney(t.profit)}</td>
-              </tr>`;
-            }).join("")}
-          </tbody>
-        </table>
-      </div>
-    `}
+    </div>` : ""}
 
     ${state.items.length===0 ? `
       <div class="empty-state">
@@ -819,14 +890,114 @@ function dashboardHTML(){
   `;
 }
 
-function statCard(iconKey, label, value, fg, bg, titleAttr){
+const DASH_SECTIONS = [["alerts","Alerts"],["stock","Stock, market value & tax"],["chart","Profit chart & recent sales"],["purchases","Recent purchases"],["top","Most profitable items"],["quick","Quick stats (deliveries, sell-through, orders)"]];
+const DASH_DEFAULT_OFF = { quick: true };
+function dashPref(k){ const p = state.dashPrefs||{}; return k in p ? p[k]!==false : !DASH_DEFAULT_OFF[k]; }
+function dashAlerts(){
+  const out = [];
+  const review = state.pendingSales.length;
+  if(review) out.push({ level: "warn", icon: "tag", text: `${review} sale${review===1?"":"s"} need${review===1?"s":""} matching to stock`, go: "sold:detected" });
+  const overdue = importsOverdueCount();
+  if(overdue) out.push({ level: "danger", icon: "globe", text: `${overdue} import${overdue===1?" is":"s are"} overdue`, go: "imports" });
+  const neg = state.items.filter(i=>!i.isPreorder && qtyRemaining(i)<0).length;
+  if(neg) out.push({ level: "danger", icon: "warning", text: `${neg} item${neg===1?" has":"s have"} more sold than bought — check the quantities`, go: "stock" });
+  const today = todayISO();
+  const due = state.pendingOrders.filter(p=>p.status!=="delivered" && p.status!=="cancelled" && p.expectedDelivery && String(p.expectedDelivery).slice(0,10)===today).length;
+  if(due) out.push({ level: "info", icon: "mail", text: `${due} deliver${due===1?"y":"ies"} expected today`, go: "orders" });
+  if(window.RestockTax){
+    try{
+      const v = RestockTax.vatCheck(allSalesForVat(), today, RestockTax.yearConfig(RestockTax.taxYearOf(today), taxSettings().overrides, taxRegion()).vatThreshold);
+      if(v.level!=="ok") out.push({ level: v.level==="warn"?"warn":"danger", icon: "percent", text: `Turnover is ${(v.percent*100).toFixed(0)}% of the VAT threshold`, go: "tax" });
+    }catch(e){}
+  }
+  return out;
+}
+function dashAlertsHTML(){
+  const a = dashAlerts();
+  if(!a.length) return "";
+  return `<div class="alert-strip">${a.map(x=>`<button class="alert-chip ${x.level}" data-goto="${x.go}">${ICONS[x.icon]||""}<span>${escapeHTML(x.text)}</span>${ICONS.chev}</button>`).join("")}</div>`;
+}
+function stockSummaryHTML(){
+  const inv = state.items.filter(i=>!i.isPreorder && !i.isCancelled && !preorderSpendPending(i));
+  const units = inv.reduce((s,i)=>s+Math.max(0,qtyRemaining(i)),0);
+  const value = inv.reduce((s,i)=>s+Math.max(0,qtyRemaining(i))*i.purchasePricePerUnit,0);
+  const products = inv.filter(i=>qtyRemaining(i)>0).length;
+  const tu = tiedUpInOrders();
+  const m = marketValueSummary();
+  let taxCard = "";
+  if(window.RestockTax){
+    try{ const p = taxPosition(RestockTax.taxYearOf(todayISO()));
+      taxCard = statCard("percent", "Put Aside for Tax", fmtMoney(p.est.total), "var(--magenta)", "var(--magenta-bg)", "Estimated income tax + Class 4 NI on this tax year's trading profit so far.", "tax", escapeHTML(p.cfg.label)+" so far · "+(taxRegionChosen() ? escapeHTML(p.cfg.regionLabel) : "choose your region"));
+    }catch(e){}
+  }
+  const mSub = m.pricedCount ? `<span class="${m.profit>=0?'pos':'neg'}">${m.profit>=0?"+":""}${fmtMoney(m.profit)}</span> unrealised · ${m.pricedCount}/${m.liveCount} priced` : "Shows once products have sold";
   return `
-    <div class="card stat-card" ${titleAttr ? `title="${escapeAttr(titleAttr)}"` : ""}>
-      <div class="top-row">
-        <div class="stat-icon" style="background:${bg};color:${fg};">${ICONS[iconKey]}</div>
-      </div>
-      <div class="stat-value" style="color:${fg}">${value}</div>
-      <div class="stat-label">${label}</div>
+    <div class="card kpi-strip">
+      ${statCard("layers","Stock Value (cost)", fmtMoney(value), "var(--cyan)", "var(--cyan-bg)", "What you paid for everything still in stock", "stock", `${units} units · ${products} products`)}
+      ${statCard("trend","Market Value", m.pricedCount ? fmtMoney(m.value) : "—", "var(--blue)", "var(--blue-bg)", "Priced products at the average of your recent sales (or a price you set)", "stock", mSub)}
+      ${statCard("cart","Tied Up in Orders", fmtMoney(tu.value), "var(--gold)", "var(--gold-bg)", "Paid for but not arrived yet. Excludes preorders not yet charged.", "orders", `${tu.orders+tu.importCount} order${tu.orders+tu.importCount===1?"":"s"}${tu.imports>0?` · ${fmtMoney(tu.imports)} imports`:""}`)}
+      ${taxCard}
+    </div>`;
+}
+function recentPurchasesPanelHTML(){
+  const recent = state.items.filter(i=>!i.isCancelled).slice().sort((a,b)=>String(b.purchaseDate||"").localeCompare(String(a.purchaseDate||""))).slice(0,5);
+  if(!recent.length) return `<div class="hint">Purchases you add show up here.</div>`;
+  return `<div class="list-rows">${recent.map(i=>`
+    <div class="list-row" data-open="${i.id}">
+      ${itemThumb(i, 32)}
+      <div style="flex:1;min-width:0;"><div class="lr-title">${escapeHTML(i.name)}</div><div class="hint" style="margin:1px 0 0;">${escapeHTML(i.retailer||"—")} · ${formatDate(i.purchaseDate)}${i.isPreorder?" · Preorder":""}</div></div>
+      <div style="text-align:right;flex-shrink:0;"><div class="mono" style="font-weight:700;">${fmtMoney(i.quantityPurchased*i.purchasePricePerUnit)}</div><div class="hint mono" style="margin:1px 0 0;">${i.quantityPurchased} × ${fmtMoney(i.purchasePricePerUnit)} · ${Math.max(0,qtyRemaining(i))} left</div></div>
+    </div>`).join("")}</div>`;
+}
+function openDashCustomise(){
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `<div class="modal-backdrop open" id="dashCustBackdrop"><div class="modal" style="width:380px;">
+    <div class="modal-header"><h2>${ICONS.gear} Customise dashboard</h2><button class="icon-btn" id="dashCustClose">${ICONS.close}</button></div>
+    <div class="modal-body">${DASH_SECTIONS.map(([k,l])=>`<label class="filter-toggle" style="cursor:pointer;"><div class="desc">${l}</div><span class="switch"><input type="checkbox" data-dash-pref="${k}" ${dashPref(k)?"checked":""}><span class="track"></span></span></label>`).join("")}</div>
+  </div></div>`;
+  const close = ()=>{ root.innerHTML = ""; renderView(); };
+  document.getElementById("dashCustClose").addEventListener("click", close);
+  document.getElementById("dashCustBackdrop").addEventListener("click", e=>{ if(e.target.id==="dashCustBackdrop") close(); });
+  root.querySelectorAll("[data-dash-pref]").forEach(c=>c.addEventListener("change", ()=>{ if(!state.dashPrefs) state.dashPrefs = {}; state.dashPrefs[c.dataset.dashPref] = c.checked; saveState(); }));
+}
+// data-goto="tab" or "tab:subtab" — used by alerts and clickable cards.
+function bindGotoLinks(scope){
+  (scope||document).querySelectorAll("[data-goto]").forEach(el=>el.addEventListener("click", e=>{
+    e.stopPropagation();
+    const [tab, sub] = el.dataset.goto.split(":");
+    ui.detailItemId = null; ui.tab = tab;
+    if(tab==="sold" && sub) soldUI.subTab = sub;
+    render();
+  }));
+}
+
+// Revenue (muted) and net profit (accent / red) per month, oldest on the left.
+function monthlyBarsSVG(rows){
+  const W = 1000, H = 220, padB = 26, padT = 14, gw = W/rows.length;
+  const max = Math.max(1, ...rows.map(r=>Math.max(r.revenue, Math.abs(r.profit))));
+  const hasNeg = rows.some(r=>r.profit<0);
+  const zero = hasNeg ? padT + (H-padB-padT)*0.8 : H-padB;
+  const scale = (zero-padT)/max;
+  const bars = rows.map((r,ix)=>{
+    const x = ix*gw + gw*0.2, bw = gw*0.28;
+    const rh = Math.max(1, r.revenue*scale), ph = Math.max(1, Math.abs(r.profit)*scale);
+    const py = r.profit>=0 ? zero-ph : zero;
+    return `<g><title>${escapeHTML(r.label)}: revenue ${fmtMoney(r.revenue)}, net profit ${fmtMoney(r.profit)}</title>
+      <rect x="${x.toFixed(1)}" y="${(zero-rh).toFixed(1)}" width="${bw.toFixed(1)}" height="${rh.toFixed(1)}" rx="3" fill="var(--border)"/>
+      <rect x="${(x+bw+3).toFixed(1)}" y="${py.toFixed(1)}" width="${bw.toFixed(1)}" height="${ph.toFixed(1)}" rx="3" fill="${r.profit>=0?"var(--violet)":"var(--red)"}"/>
+      <text x="${(ix*gw+gw/2).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="12" fill="var(--text-mute)" font-family="Inter, Segoe UI, sans-serif">${escapeHTML(r.label.split(" ")[0])}</text></g>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block;max-height:240px;"><line x1="0" x2="${W}" y1="${zero}" y2="${zero}" stroke="var(--border-soft)"/>${bars}</svg>`;
+}
+
+function statCard(iconKey, label, value, fg, bg, titleAttr, gotoTab, sub){
+  // Numbers stay neutral; only profit/loss keeps its green/red meaning.
+  const tone = fg==="var(--green)" ? " pos" : fg==="var(--red)" && /profit|margin|roi/i.test(label) ? " neg" : "";
+  return `
+    <div class="card stat-card${gotoTab?" clickable":""}" ${titleAttr ? `title="${escapeAttr(titleAttr)}"` : ""} ${gotoTab?`data-goto="${gotoTab}"`:""}>
+      <div class="stat-head"><span class="stat-ic" style="color:${fg};">${ICONS[iconKey]}</span><span class="stat-label">${label}</span></div>
+      <div class="stat-value${tone}">${value}</div>
+      ${sub ? `<div class="stat-sub">${sub}</div>` : ""}
     </div>
   `;
 }
@@ -836,7 +1007,7 @@ function miniCard(iconKey, label, value, fg, bg){
       <div class="ic" style="background:${bg};color:${fg};">${ICONS[iconKey]}</div>
       <div>
         <div class="val">${value}</div>
-        <div class="lbl">${label.toUpperCase()}</div>
+        <div class="lbl">${label}</div>
       </div>
     </div>
   `;
@@ -991,7 +1162,7 @@ function sparklineSVG(series){
       <circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="3.5" fill="${color}">
         <title>${series[i].date.toLocaleDateString(undefined,{month:'short',day:'numeric'})}: ${fmtMoney(v)}</title>
       </circle>
-      <text x="${pt[0].toFixed(1)}" y="${labelY.toFixed(1)}" font-size="10.5" font-weight="600" fill="${color}" font-family="IBM Plex Mono, monospace" text-anchor="middle">${fmtMoney(v)}</text>
+      <text x="${pt[0].toFixed(1)}" y="${labelY.toFixed(1)}" font-size="10.5" font-weight="600" fill="${color}" font-family="Inter, Segoe UI, sans-serif" text-anchor="middle">${fmtMoney(v)}</text>
     `;
   }).join("");
 
@@ -1018,12 +1189,12 @@ function sparklineSVG(series){
           <stop offset="100%" style="stop-color:var(--violet);stop-opacity:0"/>
         </linearGradient></defs>
         <line x1="${pad}" y1="${zeroY.toFixed(1)}" x2="${w-pad}" y2="${zeroY.toFixed(1)}" stroke="#232332" stroke-width="1" stroke-dasharray="3 3"/>
-        <text x="${pad}" y="${(zeroY-5).toFixed(1)}" font-size="9.5" fill="#5C5C72" font-family="IBM Plex Mono, monospace">${fmtMoney(0)}</text>
+        <text x="${pad}" y="${(zeroY-5).toFixed(1)}" font-size="9.5" fill="#6B6B76" font-family="Inter, Segoe UI, sans-serif">${fmtMoney(0)}</text>
         <path d="${areaPath}" fill="url(#sparkFill)" stroke="none"/>
         <path d="${expenseLinePath}" fill="none" style="stroke:var(--red);" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 3" opacity="0.85"/>
         <path d="${linePath}" fill="none" style="stroke:var(--violet);" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
         ${valueMarkers}
-        ${dateLabels.map(l=>`<text x="${l.x}" y="${h-6}" font-size="9.5" fill="#5C5C72" font-family="IBM Plex Mono, monospace" text-anchor="middle">${l.text}</text>`).join("")}
+        ${dateLabels.map(l=>`<text x="${l.x}" y="${h-6}" font-size="9.5" fill="#6B6B76" font-family="Inter, Segoe UI, sans-serif" text-anchor="middle">${l.text}</text>`).join("")}
         <line id="chartHoverLine" x1="0" y1="${plotTop}" x2="0" y2="${plotBottom}" stroke="var(--violet)" stroke-width="1" opacity="0" pointer-events="none"/>
         <circle id="chartHoverDot" cx="0" cy="0" r="4.5" fill="var(--violet)" stroke="var(--bg)" stroke-width="2" opacity="0" pointer-events="none"/>
       </svg>
@@ -1110,9 +1281,9 @@ function barChartSVG(series){
       </div>
       <svg id="profitChartSvg" viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;cursor:crosshair;">
         <line x1="${pad}" y1="${zeroY.toFixed(1)}" x2="${w-pad}" y2="${zeroY.toFixed(1)}" stroke="#232332" stroke-width="1" stroke-dasharray="3 3"/>
-        <text x="${pad}" y="${(zeroY-5).toFixed(1)}" font-size="9.5" fill="#5C5C72" font-family="IBM Plex Mono, monospace">${fmtMoney(0)}</text>
+        <text x="${pad}" y="${(zeroY-5).toFixed(1)}" font-size="9.5" fill="#6B6B76" font-family="Inter, Segoe UI, sans-serif">${fmtMoney(0)}</text>
         ${bars}
-        ${dateLabels.map(l=>`<text x="${l.x}" y="${h-6}" font-size="9.5" fill="#5C5C72" font-family="IBM Plex Mono, monospace" text-anchor="middle">${l.text}</text>`).join("")}
+        ${dateLabels.map(l=>`<text x="${l.x}" y="${h-6}" font-size="9.5" fill="#6B6B76" font-family="Inter, Segoe UI, sans-serif" text-anchor="middle">${l.text}</text>`).join("")}
         <line id="chartHoverLine" x1="0" y1="${plotTop}" x2="0" y2="${plotBottom}" stroke="var(--violet)" stroke-width="1" opacity="0" pointer-events="none"/>
         <circle id="chartHoverDot" cx="0" cy="0" r="4.5" fill="var(--violet)" stroke="var(--bg)" stroke-width="2" opacity="0" pointer-events="none"/>
       </svg>
@@ -1156,14 +1327,10 @@ function attachDashboardEvents(){
     btn.addEventListener("click", ()=>{ ui.chartType = btn.dataset.chartType; renderView(); });
   });
   document.getElementById("shareDailyStatsBtn").addEventListener("click", shareDailyStatsImage);
-  const mSetup = document.getElementById("marketSetupBtn");
-  if(mSetup) mSetup.addEventListener("click", ()=>{
-    // Straight to pricing once keys exist; otherwise to the key form.
-    if(window.marketAPI) window.marketAPI.getConfig().then(c=>{ if(c.configured) refreshAllMarketPrices(); else openMarketSettingsModal(); });
-    else openMarketSettingsModal();
-  });
-  const mAll = document.getElementById("marketRefreshAllBtn");
-  if(mAll) mAll.addEventListener("click", refreshAllMarketPrices);
+  const dc = document.getElementById("dashCustomiseBtn"); if(dc) dc.addEventListener("click", openDashCustomise);
+  bindGotoLinks(document.getElementById("view"));
+  document.querySelectorAll("#view .list-row[data-open]").forEach(r=>r.addEventListener("click", ()=>{ ui.detailItemId = r.dataset.open; render(); }));
+
   bindChartHoverEvents();
 }
 
@@ -1302,249 +1469,203 @@ function wrapTextLines(ctx, text, maxWidth, maxLines){
   return lines.slice(0,maxLines);
 }
 
-function shareDailyStatsImage(){
-  const stats = computeTodayStats();
-  const totalItemsQty = stats.items.reduce((s,it)=>s+it.qty,0);
-  const topItem = stats.items[0] || null;
-  const otherItems = stats.items.slice(1);
-  const trend = computeWeekTrend();
-  const W = 900;
-  const headerH = 110, heroH = 300, heroGap = 24, statsH = 96, statsGap = 20, footerH = 40;
+/* ---- Share stats image: Day / Week / Month / Year, live preview ---- */
+let shareUI = { period: "Day", hide: false };
+function shareRange(period, offset){
+  // offset 0 = this period so far, 1 = the whole previous period
+  const now = new Date(); const d = new Date(now); d.setHours(0,0,0,0);
+  let s, e;
+  if(period==="Day"){ s = new Date(d); s.setDate(s.getDate()-offset); e = new Date(s); }
+  else if(period==="Week"){ s = new Date(d); const wd = s.getDay(); s.setDate(s.getDate()-(wd===0?6:wd-1)-7*offset); e = new Date(s); e.setDate(e.getDate()+6); }
+  else if(period==="Month"){ s = new Date(d.getFullYear(), d.getMonth()-offset, 1); e = new Date(s.getFullYear(), s.getMonth()+1, 0); }
+  else { s = new Date(d.getFullYear()-offset, 0, 1); e = new Date(s.getFullYear(), 11, 31); }
+  if(offset===0) e = d;
+  return { start: localISO(s), end: localISO(e) };
+}
+function shareStats(period){
+  const r = shareRange(period, 0), p = shareRange(period, 1);
+  const inR = (x, rg)=>{ x = String(x||"").slice(0,10); return x && x>=rg.start && x<=rg.end; };
+  const calc = rg=>{
+    let revenue=0, cost=0, fees=0, units=0, sales=0, spent=0;
+    const byProduct = {};
+    state.items.forEach(i=>{
+      (i.sales||[]).forEach(s=>{ if(!inR(s.saleDate, rg)) return;
+        const rev = saleRevenue(s), c = s.quantitySold*i.purchasePricePerUnit;
+        revenue += rev; cost += c; fees += (s.fees||0); units += s.quantitySold; sales++;
+        const k = productKey(i.name); const b = byProduct[k] || (byProduct[k] = { name: i.name, units: 0, profit: 0 });
+        b.units += s.quantitySold; b.profit += rev-(s.fees||0)-c; });
+      if(!preorderSpendPending(i) && !i.isCancelled && inR(i.purchaseDate, rg)) spent += totalCost(i);
+    });
+    const expenses = (state.expenses||[]).filter(e=>inR(e.date, rg)).reduce((t,e)=>t+(Number(e.amount)||0),0);
+    const gross = revenue - fees - cost;
+    return { revenue, cost, fees, units, sales, spent, expenses, gross, net: gross-expenses,
+      margin: revenue>0 ? gross/revenue*100 : 0, roi: cost>0 ? gross/cost*100 : 0,
+      top: Object.values(byProduct).sort((a,b)=>b.profit-a.profit).slice(0,3) };
+  };
+  const cur = calc(r), prev = calc(p);
+  // chart: days of the week/month, months of the year, last 7 days for a single day
+  let series = [];
+  const pt = (label, rg)=>({ label, value: calc(rg).net });
+  const day = n=>{ const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()-n); return localISO(d); };
+  if(period==="Day") for(let n=6;n>=0;n--){ const iso = day(n); series.push(pt(new Date(iso+"T00:00:00").toLocaleDateString("en-GB",{weekday:"short"}), {start:iso,end:iso})); }
+  else if(period==="Year"){ const y = new Date().getFullYear(); for(let m=0;m<=new Date().getMonth();m++){ const s = localISO(new Date(y,m,1)), e = localISO(new Date(y,m+1,0)); series.push(pt(new Date(y,m,1).toLocaleDateString("en-GB",{month:"short"}), {start:s,end:e})); } }
+  else { for(let d = new Date(r.start+"T00:00:00"); localISO(d)<=r.end; d.setDate(d.getDate()+1)){ const iso = localISO(d); series.push(pt(period==="Week" ? d.toLocaleDateString("en-GB",{weekday:"short"}) : String(d.getDate()), {start:iso,end:iso})); } }
+  const labels = { Day: ["Today","yesterday"], Week: ["This week","last week"], Month: ["This month","last month"], Year: ["This year","last year"] }[period];
+  const fmtD = iso=>new Date(iso+"T00:00:00").toLocaleDateString("en-GB",{day:"numeric",month:"short",year:period==="Year"?"numeric":undefined});
+  return { period, range: r, cur, prev, series, title: labels[0], prevLabel: labels[1],
+    rangeText: r.start===r.end ? new Date(r.start+"T00:00:00").toLocaleDateString("en-GB",{weekday:"long",day:"numeric",month:"long",year:"numeric"}) : fmtD(r.start)+" – "+fmtD(r.end) };
+}
 
-  const measureCanvas = document.createElement("canvas");
-  const mctx = measureCanvas.getContext("2d");
-
-  // Other items' row heights, computed up front from actual wrapped text
-  // (same approach the original list used) so the canvas can be sized
-  // correctly before anything is drawn, rather than guessing.
-  const listX = 40, listW = W-80, rowPad = 16, rankW = 24, rightBlockW = 140;
-  const nameMaxWidth = listW - rowPad*2 - rankW - 14 - rightBlockW - 16;
-  mctx.font = "700 15px Arial";
-  const otherLayouts = otherItems.map(it=>{
-    const lines = wrapTextLines(mctx, it.name, nameMaxWidth, 2);
-    return { ...it, lines, rowH: 14+14+6+lines.length*19+14 };
-  });
-  const listHeaderH = otherLayouts.length ? 34 : 0;
-  const listH = otherLayouts.length ? otherLayouts.reduce((s,l)=>s+l.rowH+10,0)-10 : 0;
-  const listGap = otherLayouts.length ? 24 : 0;
-
-  const H = headerH + heroH + heroGap + listHeaderH + listH + listGap + statsH + statsGap + footerH;
-
-  const canvas = document.createElement("canvas");
+async function drawShareImage(canvas, period, hide){
+  const S = shareStats(period);
+  const W = 1080, H = 1350;
   canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext("2d");
+  try{ await Promise.all(["800 120px Inter","700 40px Inter","600 28px Inter","500 24px Inter"].map(f=>document.fonts.load(f))); }catch(e){}
+  const css = getComputedStyle(document.documentElement);
+  const accent = (css.getPropertyValue("--violet")||"#9B6BF5").trim(), accent2 = (css.getPropertyValue("--magenta")||"#E869E0").trim();
+  const GREEN = "#3DD68C", RED = "#F16565", TXT = "#F4F4F5", DIM = "#A1A1AA", MUTE = "#6B6B76";
+  const F = (w, px)=>`${w} ${px}px Inter, "Segoe UI", Arial, sans-serif`;
+  const money = v=> hide ? "£ •••" : fmtMoney(v);
+  const rr = (x,y,w,h,r)=>{ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); };
+  const fit = (text, max)=>{ let t = text; while(ctx.measureText(t).width>max && t.length>1) t = t.slice(0,-2); return t===text ? t : t.trimEnd()+"…"; };
 
-  ctx.fillStyle = "#0A0A12";
-  ctx.fillRect(0,0,W,H);
-  const topGrad = ctx.createLinearGradient(0,0,W,0);
-  topGrad.addColorStop(0,"#9B6BF5"); topGrad.addColorStop(1,"#F55BC2");
-  ctx.fillStyle = topGrad;
-  ctx.fillRect(0,0,W,6);
+  // background: near-black, soft accent glows, faint dot grid
+  ctx.fillStyle = "#08080A"; ctx.fillRect(0,0,W,H);
+  let g = ctx.createRadialGradient(140, 80, 0, 140, 80, 760); g.addColorStop(0, accent+"55"); g.addColorStop(1, "transparent"); ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  g = ctx.createRadialGradient(W, H*0.55, 0, W, H*0.55, 620); g.addColorStop(0, accent2+"26"); g.addColorStop(1, "transparent"); ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = "rgba(255,255,255,0.035)";
+  for(let x=30;x<W;x+=36) for(let y=30;y<H;y+=36){ ctx.beginPath(); ctx.arc(x,y,1.2,0,Math.PI*2); ctx.fill(); }
 
-  // --- Header: circular avatar + brand, summary badge + date ---
-  ctx.save();
-  ctx.beginPath(); ctx.arc(60,50,20,0,Math.PI*2); ctx.clip();
-  const logoGrad = ctx.createLinearGradient(40,30,80,70);
-  logoGrad.addColorStop(0,"#9B6BF5"); logoGrad.addColorStop(1,"#F55BC2");
-  ctx.fillStyle = logoGrad;
-  ctx.fillRect(40,30,40,40);
-  ctx.restore();
-  ctx.fillStyle = "#fff";
-  ctx.font = "700 18px Arial";
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  ctx.fillText("R", 60, 51);
-  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  // header: logo + brand, period pill
+  const M = 72;
+  let lg = ctx.createLinearGradient(M, 64, M+64, 128); lg.addColorStop(0, accent); lg.addColorStop(1, accent2);
+  rr(M, 64, 64, 64, 18); ctx.fillStyle = lg; ctx.fill();
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 3.5; ctx.lineJoin = "round";
+  const cx = M+32, cy = 96;
+  ctx.beginPath(); ctx.moveTo(cx, cy-17); ctx.lineTo(cx+15, cy-8); ctx.lineTo(cx+15, cy+9); ctx.lineTo(cx, cy+18); ctx.lineTo(cx-15, cy+9); ctx.lineTo(cx-15, cy-8); ctx.closePath(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx-15, cy-8); ctx.lineTo(cx, cy+1); ctx.lineTo(cx+15, cy-8); ctx.moveTo(cx, cy+1); ctx.lineTo(cx, cy+18); ctx.stroke();
+  ctx.fillStyle = TXT; ctx.font = F(700, 36); ctx.textBaseline = "alphabetic"; ctx.fillText("Restock", M+86, 98);
+  ctx.fillStyle = MUTE; ctx.font = F(500, 22); ctx.fillText("Reseller stats", M+86, 126);
+  ctx.font = F(700, 22); const pill = S.title.toUpperCase(); const pw = ctx.measureText(pill).width + 44;
+  rr(W-M-pw, 70, pw, 48, 24); ctx.fillStyle = "rgba(255,255,255,0.06)"; ctx.fill(); ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = TXT; ctx.textAlign = "center"; ctx.fillText(pill, W-M-pw/2, 102); ctx.textAlign = "right";
+  ctx.fillStyle = MUTE; ctx.font = F(500, 22); ctx.fillText(S.rangeText, W-M, 150); ctx.textAlign = "left";
 
-  ctx.fillStyle = "#8E8EA8";
-  ctx.font = "700 11px Arial";
-  ctx.fillText("RESTOCK", 92, 42);
-  ctx.fillStyle = "#EDEDF5";
-  ctx.font = "700 24px Arial";
-  ctx.fillText("Today's Purchases", 92, 66);
+  // hero: net profit (or margin when amounts are hidden) + change vs previous period
+  const c = S.cur, pv = S.prev;
+  const heroVal = hide ? c.margin.toFixed(1)+"%" : (c.net>0.004?"+":"")+fmtMoney(c.net);
+  ctx.fillStyle = DIM; ctx.font = F(600, 28); ctx.fillText(hide ? "Profit margin" : "Net profit", M, 268);
+  const hg = ctx.createLinearGradient(M, 290, M+700, 400);
+  hg.addColorStop(0, (hide||c.net>=0) ? "#FFFFFF" : RED); hg.addColorStop(1, (hide||c.net>=0) ? GREEN : "#FF9A9A");
+  ctx.fillStyle = hg; ctx.font = F(800, 132); ctx.fillText(heroVal, M-6, 400);
+  const base = hide ? pv.margin : pv.net, now = hide ? c.margin : c.net;
+  let deltaTxt, up = now>=base;
+  const pctChange = Math.abs(base) > 0.005 ? Math.abs((now-base)/Math.abs(base)*100) : Infinity;
+  if(Math.abs(now-base) < 0.005) deltaTxt = `Same as ${S.prevLabel}`;
+  else if(hide) deltaTxt = `${up?"▲":"▼"} ${Math.abs(now-base).toFixed(1)} pts vs ${S.prevLabel}`;
+  else if(pctChange <= 300) deltaTxt = `${up?"▲":"▼"} ${pctChange.toFixed(0)}% vs ${S.prevLabel}`;
+  else deltaTxt = `${up?"▲":"▼"} ${fmtMoney(Math.abs(now-base))} vs ${S.prevLabel}`;
+  ctx.font = F(700, 24); const dw = ctx.measureText(deltaTxt).width + 36;
+  const flat = Math.abs(now-base) < 0.005;
+  rr(M, 432, dw, 46, 23); ctx.fillStyle = flat ? "rgba(255,255,255,0.07)" : up ? "rgba(61,214,140,0.14)" : "rgba(241,101,101,0.14)"; ctx.fill();
+  ctx.fillStyle = flat ? DIM : up ? GREEN : RED; ctx.fillText(deltaTxt, M+18, 463);
+  ctx.fillStyle = MUTE; ctx.font = F(500, 24);
+  ctx.fillText(hide ? `${c.units} item${c.units===1?"":"s"} sold` : `on ${fmtMoney(c.revenue)} revenue · ${c.margin.toFixed(0)}% margin`, M+dw+18, 463);
 
-  const badgeText = "SUMMARY READY", badgeW = 168, badgeH = 30;
-  const badgeX = W-40-badgeW, badgeY = 30;
-  ctx.fillStyle = "rgba(61,214,140,0.13)";
-  roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 15);
-  ctx.fill();
-  ctx.fillStyle = "#3DD68C";
-  ctx.beginPath(); ctx.arc(badgeX+18, badgeY+badgeH/2, 4, 0, Math.PI*2); ctx.fill();
-  ctx.font = "700 12px Arial";
-  ctx.fillText(badgeText, badgeX+30, badgeY+badgeH/2+4);
-  ctx.fillStyle = "#8E8EA8";
-  ctx.font = "400 13px Arial";
-  ctx.textAlign = "right";
-  ctx.fillText(new Date().toLocaleDateString(undefined,{weekday:'long', year:'numeric', month:'long', day:'numeric'}), W-40, badgeY+badgeH+22);
+  // chart card
+  const cy0 = 520, ch = 320, cw = W-2*M;
+  rr(M, cy0, cw, ch, 28); ctx.fillStyle = "rgba(255,255,255,0.035)"; ctx.fill(); ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = DIM; ctx.font = F(600, 22); ctx.fillText(S.period==="Day" ? "Profit · last 7 days" : S.period==="Year" ? "Profit by month" : "Profit by day", M+32, cy0+50);
+  const pts = S.series, px0 = M+40, px1 = M+cw-40, py0 = cy0+86, py1 = cy0+ch-58;
+  const vals = pts.map(p=>p.value), vmax = Math.max(0, ...vals), vmin = Math.min(0, ...vals), span = (vmax-vmin)||1;
+  const X = i=> pts.length>1 ? px0 + (px1-px0)*i/(pts.length-1) : (px0+px1)/2;
+  const Y = v=> py1 - (v-vmin)/span*(py1-py0);
+  ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1.5; ctx.setLineDash([6,8]); ctx.beginPath(); ctx.moveTo(px0, Y(0)); ctx.lineTo(px1, Y(0)); ctx.stroke(); ctx.setLineDash([]);
+  if(pts.length>1){
+    const path = ()=>{ ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0])); for(let i=1;i<pts.length;i++){ const xm = (X(i-1)+X(i))/2; ctx.bezierCurveTo(xm, Y(vals[i-1]), xm, Y(vals[i]), X(i), Y(vals[i])); } };
+    path(); ctx.lineTo(X(pts.length-1), py1); ctx.lineTo(X(0), py1); ctx.closePath();
+    const fg = ctx.createLinearGradient(0, py0, 0, py1); fg.addColorStop(0, accent+"66"); fg.addColorStop(1, accent+"00"); ctx.fillStyle = fg; ctx.fill();
+    path(); const sg = ctx.createLinearGradient(px0, 0, px1, 0); sg.addColorStop(0, accent); sg.addColorStop(1, accent2); ctx.strokeStyle = sg; ctx.lineWidth = 5; ctx.lineCap = "round"; ctx.stroke();
+    const li = pts.length-1; ctx.beginPath(); ctx.arc(X(li), Y(vals[li]), 9, 0, Math.PI*2); ctx.fillStyle = "#fff"; ctx.fill(); ctx.beginPath(); ctx.arc(X(li), Y(vals[li]), 5, 0, Math.PI*2); ctx.fillStyle = accent2; ctx.fill();
+  } else { ctx.beginPath(); ctx.arc(X(0), Y(vals[0]||0), 9, 0, Math.PI*2); ctx.fillStyle = accent; ctx.fill(); }
+  ctx.fillStyle = MUTE; ctx.font = F(500, 19); ctx.textAlign = "center";
+  const step = Math.max(1, Math.ceil(pts.length/8));
+  pts.forEach((p,i)=>{ if(i%step===0 || i===pts.length-1) ctx.fillText(p.label, X(i), cy0+ch-22); });
   ctx.textAlign = "left";
 
-  // --- Hero: dashed glow panel (left) + featured top item (right) ---
-  const heroY = headerH;
-  const panelW = 340, panelX = 40;
-  ctx.save();
-  ctx.strokeStyle = "#2A2A3A";
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([5,5]);
-  roundRectPath(ctx, panelX, heroY, panelW, heroH, 16);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.restore();
-
-  const glowCx = panelX+panelW/2, glowCy = heroY+heroH/2;
-  const glow = ctx.createRadialGradient(glowCx,glowCy,0,glowCx,glowCy,150);
-  glow.addColorStop(0,"rgba(155,107,245,0.18)");
-  glow.addColorStop(1,"rgba(155,107,245,0)");
-  ctx.fillStyle = glow;
-  ctx.beginPath(); ctx.arc(glowCx,glowCy,150,0,Math.PI*2); ctx.fill();
-
-  // Retailer shown as a bold wordmark in Restock's own accent colour —
-  // deliberately not attempting to reproduce any actual retailer's real
-  // logo, font, or brand colour, just a stylized name treatment.
-  ctx.fillStyle = "#B98CFF";
-  ctx.font = "italic 700 34px Arial";
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  const wordmark = topItem ? (topItem.retailer || "Restock") : "Restock";
-  mctx.font = "italic 700 34px Arial";
-  const wmLines = wrapTextLines(mctx, wordmark, panelW-60, 2);
-  wmLines.forEach((line,i)=>ctx.fillText(line, glowCx, glowCy + (i-(wmLines.length-1)/2)*40));
-  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
-
-  const detailX = panelX+panelW+24, detailW = W-40-detailX;
-  if(topItem){
-    ctx.fillStyle = "rgba(155,107,245,0.14)";
-    mctx.font = "700 13px Arial";
-    const pillTextW = mctx.measureText(wordmark).width;
-    roundRectPath(ctx, detailX, heroY+8, pillTextW+28, 26, 13);
-    ctx.fill();
-    ctx.fillStyle = "#B98CFF";
-    ctx.beginPath(); ctx.arc(detailX+14, heroY+21, 3, 0, Math.PI*2); ctx.fill();
-    ctx.font = "700 13px Arial";
-    ctx.fillText(wordmark, detailX+24, heroY+25);
-
-    ctx.fillStyle = "#EDEDF5";
-    ctx.font = "700 26px Arial";
-    mctx.font = "700 26px Arial";
-    const nameLines = wrapTextLines(mctx, topItem.name, detailW, 3);
-    let ny = heroY+70;
-    nameLines.forEach(line=>{ ctx.fillText(line, detailX, ny); ny += 34; });
-
-    ctx.fillStyle = "#8E8EA8";
-    ctx.font = "400 15px Arial";
-    const perUnit = topItem.qty ? topItem.spent/topItem.qty : topItem.spent;
-    ctx.fillText(`Qty ${topItem.qty} · ${fmtMoney(perUnit)} each · ${fmtMoney(topItem.spent)} total`, detailX, ny+14);
-  } else {
-    ctx.fillStyle = "#8E8EA8";
-    ctx.font = "400 16px Arial";
-    ctx.fillText("Nothing bought today yet.", detailX, heroY+heroH/2);
-  }
-
-  // --- Also bought: every remaining item, with retailer/qty/price/total ---
-  let cursorY = heroY+heroH+heroGap;
-  if(otherLayouts.length){
-    ctx.fillStyle = "#EDEDF5";
-    ctx.font = "700 16px Arial";
-    ctx.fillText(`Also bought (${otherLayouts.length})`, listX, cursorY+16);
-    cursorY += listHeaderH;
-
-    otherLayouts.forEach((l,i)=>{
-      const rowH = l.rowH;
-      ctx.fillStyle = "#15151F";
-      roundRectPath(ctx, listX, cursorY, listW, rowH, 10);
-      ctx.fill();
-
-      // Rank badge
-      ctx.beginPath();
-      ctx.arc(listX+rowPad+11, cursorY+rowH/2, 11, 0, Math.PI*2);
-      ctx.fillStyle = "rgba(155,107,245,0.16)";
-      ctx.fill();
-      ctx.fillStyle = "#9B6BF5";
-      ctx.font = "700 12px Arial";
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(String(i+2), listX+rowPad+11, cursorY+rowH/2+1);
-      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
-
-      const textX = listX+rowPad+rankW+14;
-      const blockTopY = cursorY + (rowH - (14+6+l.lines.length*19))/2;
-      // Retailer, small caps with an accent dot
-      ctx.fillStyle = "#9B6BF5";
-      ctx.beginPath(); ctx.arc(textX+3, blockTopY+4, 3, 0, Math.PI*2); ctx.fill();
-      ctx.fillStyle = "#8E8EA8";
-      ctx.font = "700 11px Arial";
-      ctx.fillText((l.retailer||"Unknown").toUpperCase(), textX+12, blockTopY+8);
-      // Item name, wrapped
-      ctx.fillStyle = "#EDEDF5";
-      ctx.font = "700 15px Arial";
-      let nameY = blockTopY+14+19;
-      l.lines.forEach(line=>{ ctx.fillText(line, textX, nameY); nameY += 19; });
-
-      // Right side: qty × price-each on top, bold total below
-      const rightX = listX+listW-rowPad;
-      const perUnit = l.qty ? l.spent/l.qty : l.spent;
-      ctx.textAlign = "right";
-      ctx.fillStyle = "#8E8EA8";
-      ctx.font = "400 12px Arial";
-      ctx.fillText(`×${l.qty} · ${fmtMoney(perUnit)} each`, rightX, cursorY+rowH/2-6);
-      ctx.fillStyle = "#EDEDF5";
-      ctx.font = "700 17px Arial";
-      ctx.fillText(fmtMoney(l.spent), rightX, cursorY+rowH/2+16);
-      ctx.textAlign = "left";
-
-      cursorY += rowH + 10;
-    });
-    cursorY += listGap-10;
-  }
-
-  // --- Stats footer: two metrics with real 7-day trend sparklines ---
-  const statsY = cursorY;
-  ctx.fillStyle = "#15151F";
-  roundRectPath(ctx, 40, statsY, W-80, statsH, 14);
-  ctx.fill();
-  ctx.strokeStyle = "#232332";
-  ctx.lineWidth = 1;
-  roundRectPath(ctx, 40, statsY, W-80, statsH, 14);
-  ctx.stroke();
-
-  const metrics = [
-    { label: "ORDERS TODAY", value: String(stats.orderCount), color: "#F5B942", bg: "rgba(245,185,66,0.13)", icon: "cart", trend: trend.orderCounts },
-    { label: "TOTAL SPENT", value: fmtMoney(stats.spent), color: "#3DD68C", bg: "rgba(61,214,140,0.13)", icon: "coin", trend: trend.spendAmounts }
+  // stat tiles 2x2
+  const tiles = [
+    ["Revenue", money(c.revenue), `${c.sales} sale${c.sales===1?"":"s"}`],
+    ["Items sold", String(c.units), hide ? "" : `avg ${fmtMoney(c.units? c.revenue/c.units : 0)} each`],
+    ["Spent on stock", money(c.spent), hide ? "" : (c.expenses ? `+ ${fmtMoney(c.expenses)} expenses` : "no other expenses")],
+    ["Return on cost", c.roi.toFixed(0)+"%", `${c.margin.toFixed(0)}% margin`]
   ];
-  const halfW = (W-80)/2;
-  metrics.forEach((m,i)=>{
-    const mx = 40 + i*halfW;
-    if(i===1){
-      ctx.strokeStyle = "#232332";
-      ctx.beginPath(); ctx.moveTo(mx,statsY+16); ctx.lineTo(mx,statsY+statsH-16); ctx.stroke();
-    }
-    const iconX = mx+(i===0?24:44);
-    roundRectPath(ctx, iconX, statsY+26, 44, 44, 11);
-    ctx.fillStyle = m.bg;
-    ctx.fill();
-    ctx.fillStyle = m.color;
-    drawStatIcon(ctx, m.icon, iconX+22, statsY+48);
-
-    ctx.fillStyle = "#8E8EA8";
-    ctx.font = "700 11px Arial";
-    ctx.fillText(m.label, iconX+56, statsY+40);
-    ctx.fillStyle = "#EDEDF5";
-    ctx.font = "700 22px Arial";
-    ctx.fillText(m.value, iconX+56, statsY+64);
-
-    const sparkX = iconX+140, sparkW = halfW-(sparkX-mx)-30;
-    if(sparkW>40) drawSparkline(ctx, sparkX, statsY+22, sparkW, statsH-44, m.trend, m.color);
+  const gap = 16, tw = (cw-3*gap)/4, th = 150, ty0 = cy0+ch+24;
+  tiles.forEach((t,ix)=>{
+    const x = M + ix*(tw+gap), y = ty0;
+    rr(x, y, tw, th, 22); ctx.fillStyle = "rgba(255,255,255,0.035)"; ctx.fill(); ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = MUTE; ctx.font = F(600, 17); ctx.fillText(fit(t[0].toUpperCase(), tw-40), x+22, y+40);
+    let size = 44; ctx.font = F(800, size); while(ctx.measureText(t[1]).width > tw-40 && size>22){ size -= 2; ctx.font = F(800, size); }
+    ctx.fillStyle = TXT; ctx.fillText(t[1], x+22, y+94);
+    ctx.fillStyle = MUTE; ctx.font = F(500, 17); ctx.fillText(fit(t[2], tw-40), x+22, y+126);
   });
 
-  ctx.fillStyle = "#5C5C72";
-  ctx.font = "400 12px Arial";
-  ctx.textAlign = "center";
-  ctx.fillText("Generated with Restock", W/2, H-18);
-  ctx.textAlign = "left";
+  // top sellers
+  const sy = ty0 + th + 52;
+  ctx.fillStyle = DIM; ctx.font = F(600, 22); ctx.fillText("Top sellers", M, sy+10);
+  if(!c.top.length){ ctx.fillStyle = MUTE; ctx.font = F(500, 24); ctx.fillText("No sales in this period yet", M, sy+58); }
+  c.top.forEach((t,ix)=>{
+    const y = sy + 30 + ix*60;
+    const medal = ["#E8B23D","#C9CDD4","#C08344"][ix];
+    ctx.beginPath(); ctx.arc(M+18, y+18, 18, 0, Math.PI*2); ctx.fillStyle = medal; ctx.fill();
+    ctx.fillStyle = "#0A0A0C"; ctx.font = F(800, 20); ctx.textAlign = "center"; ctx.fillText(String(ix+1), M+18, y+25); ctx.textAlign = "left";
+    ctx.fillStyle = TXT; ctx.font = F(600, 25); ctx.fillText(fit(t.name, cw-330), M+54, y+27);
+    ctx.textAlign = "right"; ctx.fillStyle = MUTE; ctx.font = F(500, 22); ctx.fillText(`${t.units} sold`, W-M-150, y+27);
+    ctx.fillStyle = t.profit>=0 ? GREEN : RED; ctx.font = F(700, 25); ctx.fillText(hide ? "•••" : (t.profit>=0?"+":"")+fmtMoney(t.profit), W-M, y+27); ctx.textAlign = "left";
+  });
 
-  canvas.toBlob(blob=>{
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `restock-daily-stats-${todayISO()}.png`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // footer
+  ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.beginPath(); ctx.moveTo(M, H-78); ctx.lineTo(W-M, H-78); ctx.stroke();
+  ctx.fillStyle = MUTE; ctx.font = F(500, 20); ctx.fillText("Tracked with Restock", M, H-40);
+  ctx.textAlign = "right"; ctx.fillText(new Date().toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"}), W-M, H-40); ctx.textAlign = "left";
+  return S;
+}
+
+function shareDailyStatsImage(){ openShareStatsModal(); }
+function openShareStatsModal(){
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `<div class="modal-backdrop open" id="shareBackdrop"><div class="modal share-modal">
+    <div class="modal-header"><h2>${ICONS.download} Share your stats</h2><button class="icon-btn" id="shareClose">${ICONS.close}</button></div>
+    <div class="modal-body">
+      <div class="share-controls">
+        <div class="segmented">${["Day","Week","Month","Year"].map(p=>`<button data-share-period="${p}" class="${shareUI.period===p?"active":""}">${p}</button>`).join("")}</div>
+        <label class="pill-check"><input type="checkbox" id="shareHide" ${shareUI.hide?"checked":""}> Hide £ amounts</label>
+      </div>
+      <div class="share-preview"><canvas id="shareCanvas"></canvas></div>
+      <div style="display:flex;gap:8px;margin-top:14px;">
+        <button class="btn-primary" id="shareDownload" style="flex:1;">${ICONS.download} Download image</button>
+        <button class="btn-secondary" id="shareCopy" style="flex:1;">Copy image</button>
+      </div>
+    </div></div></div>`;
+  const canvas = document.getElementById("shareCanvas");
+  const redraw = ()=>drawShareImage(canvas, shareUI.period, shareUI.hide);
+  redraw();
+  document.getElementById("shareClose").addEventListener("click", ()=>{ root.innerHTML = ""; });
+  root.querySelectorAll("[data-share-period]").forEach(b=>b.addEventListener("click", ()=>{
+    shareUI.period = b.dataset.sharePeriod;
+    root.querySelectorAll("[data-share-period]").forEach(x=>x.classList.toggle("active", x===b));
+    redraw();
+  }));
+  document.getElementById("shareHide").addEventListener("change", e=>{ shareUI.hide = e.target.checked; redraw(); });
+  document.getElementById("shareDownload").addEventListener("click", ()=>{
+    canvas.toBlob(blob=>{ const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = `restock-${shareUI.period.toLowerCase()}-stats-${todayISO()}.png`; a.click(); setTimeout(()=>URL.revokeObjectURL(url), 1000); });
+  });
+  document.getElementById("shareCopy").addEventListener("click", ()=>{
+    canvas.toBlob(async blob=>{
+      try{ await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]); showToast("Image copied — paste it anywhere"); }
+      catch(e){ showToast("Couldn't copy — use Download instead", "close"); }
+    });
   });
 }
 
@@ -1767,51 +1888,23 @@ function analyticsHTML(){
       </div>
     </div>
 
-    <div class="card panel" style="margin-bottom:16px;padding:14px 16px;">
-      <div class="panel-title">Profit by Month</div>
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead><tr style="color:var(--text-dim);font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;">
-          <th style="text-align:left;padding:6px 4px;">Month</th>
-          <th style="text-align:right;padding:6px 4px;">Revenue</th>
-          <th style="text-align:right;padding:6px 4px;">Expenses</th>
-          <th style="text-align:right;padding:6px 4px;">Net Profit</th>
-        </tr></thead>
-        <tbody>
-          ${monthlyProfitRows(12).map(r=>`<tr style="border-top:1px solid var(--border);">
-            <td style="text-align:left;padding:7px 4px;">${r.label}</td>
-            <td class="mono" style="text-align:right;padding:7px 4px;">${fmtMoney(r.revenue)}</td>
-            <td class="mono" style="text-align:right;padding:7px 4px;color:${r.expenses?"var(--red)":"var(--text-dim)"};">${r.expenses?fmtMoney(r.expenses):"—"}</td>
-            <td class="mono ${r.profit>=0?"pos":"neg"}" style="text-align:right;padding:7px 4px;font-weight:600;">${fmtMoney(r.profit)}</td>
-          </tr>`).join("")}
-        </tbody>
-      </table>
-    </div>
-
-    <div class="card panel" style="margin-bottom:16px;padding:14px 16px;">
-      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
-        <span class="panel-title" style="margin-bottom:0;font-size:12px;">Turnover — Trailing 12 Months</span>
-        <span
-          title="${escapeAttr((rollingTurnover>=VAT_THRESHOLD
-            ? `This is over the current £90,000 UK VAT registration threshold — if it's stayed here, VAT registration may already be required. This isn't tax advice; check with HMRC or an accountant.`
-            : `${fmtMoney(Math.max(0,VAT_THRESHOLD-rollingTurnover))} of headroom left at the current £90,000 UK VAT registration threshold, always worth double-checking with HMRC since it can change. Registration is required once turnover exceeds this in any rolling 12-month period, or if you expect to exceed it in the next 30 days.`
-          ) + ` Rolling 365 days from today, independent of the period filter above, not a calendar year. Gross sales revenue before fees, not profit — this is what "taxable turnover" is based on, excluding VAT itself. Since none of your recorded prices include VAT yet, that distinction doesn't change the figure shown — it would start to matter once registered.`)}"
-          style="display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--card-2);color:var(--text-dim);font-size:10px;font-weight:700;cursor:help;flex-shrink:0;"
-        >?</span>
-      </div>
-      <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-        <span style="font-size:22px;font-weight:700;color:${rollingTurnover>=VAT_THRESHOLD?"var(--red)":rollingTurnover>=VAT_THRESHOLD*0.85?"var(--gold)":"var(--text)"};">${fmtMoney(rollingTurnover)}</span>
-        <span class="hint" style="margin:0;">of ${fmtMoney(VAT_THRESHOLD)}</span>
-      </div>
-      <div style="height:6px;background:var(--card-2);border-radius:3px;overflow:hidden;">
-        <div style="height:100%;width:${Math.min(100,(rollingTurnover/VAT_THRESHOLD)*100)}%;background:${rollingTurnover>=VAT_THRESHOLD?"var(--red)":rollingTurnover>=VAT_THRESHOLD*0.85?"var(--gold)":"var(--violet)"};border-radius:3px;"></div>
-      </div>
-    </div>
-
-    <div class="stat-grid" style="margin-bottom:16px;">
+    <div class="card kpi-strip" style="margin:0 0 16px;">
+      ${statCard("cash", "Turnover (12 months)", fmtMoney(rollingTurnover), "var(--violet)", "var(--violet-bg)", "Rolling 12-month sales, which is what the VAT threshold is measured on. Full tracker on Tax & Finance.", "tax", `${((rollingTurnover/VAT_THRESHOLD)*100).toFixed(1)}% of the ${fmtMoney(VAT_THRESHOLD)} VAT threshold`)}
       ${statCard("percent", "Sell-Through Rate", fmtPct(sellThroughRate), "var(--violet)", "var(--violet-bg)", "Percentage of everything you've ever bought that's since sold")}
       ${statCard("trend", "Avg. Days to Sell", avgDaysToSell===null ? "—" : avgDaysToSell+"d", "var(--cyan)", "var(--cyan-bg)", "Average time between buying an item and it selling")}
       ${statCard("stock", "Inventory Value", fmtMoney(inventoryValue), "var(--blue)", "var(--blue-bg)", "What your current unsold stock cost to buy")}
       ${statCard("cart", `Dead Stock (${DEAD_STOCK_DAYS}+ days)`, ""+deadStock.length, deadStock.length>0?"var(--red)":"var(--green)", deadStock.length>0?"var(--red-bg)":"var(--green-bg)", "Unsold items sitting for two months or more")}
+    </div>
+
+    <div class="card panel" style="margin-bottom:16px;">
+      <div class="panel-title" style="display:flex;justify-content:space-between;align-items:center;">Last 12 months <span class="chart-key"><i style="background:var(--border)"></i>Revenue <i style="background:var(--violet)"></i>Net profit</span></div>
+      ${monthlyBarsSVG(monthlyProfitRows(12).slice().reverse())}
+      <details class="fold"><summary>Show the figures</summary>
+        <table class="data-table" style="margin-top:8px;">
+          <thead><tr><th>Month</th><th style="text-align:right;">Revenue</th><th style="text-align:right;">Expenses</th><th style="text-align:right;">Net profit</th></tr></thead>
+          <tbody>${monthlyProfitRows(12).map(r=>`<tr style="cursor:default;"><td>${r.label}</td><td style="text-align:right;">${fmtMoney(r.revenue)}</td><td style="text-align:right;" class="${r.expenses?"neg":"dim"}">${r.expenses?fmtMoney(r.expenses):"—"}</td><td style="text-align:right;font-weight:600;" class="${r.profit>=0?"pos":"neg"}">${fmtMoney(r.profit)}</td></tr>`).join("")}</tbody>
+        </table>
+      </details>
     </div>
 
     <div class="dash-grid" style="margin-bottom:16px;">
@@ -1982,13 +2075,136 @@ function bindChartHoverEvents(){
 }
 
 /* ============================================================
+   CATEGORIES & SUBCATEGORIES
+   Built-in categories + any you type under "Other" (saved for next time),
+   each with optional subcategories (e.g. Toys › Slime Mart). One control is
+   shared by every form; it can pick the category for you when it's confident.
+   ============================================================ */
+function categoryStore(){
+  if(!Array.isArray(state.customCategories)) state.customCategories = [];
+  if(!state.subcategories || typeof state.subcategories!=="object") state.subcategories = {};
+  return state;
+}
+function allCategories(){
+  categoryStore();
+  const base = CATEGORIES.filter(c=>c!=="Other");
+  const extra = state.customCategories.filter(c=>c && !CATEGORIES.includes(c)).sort((a,b)=>a.localeCompare(b));
+  return base.concat(extra, ["Other"]);
+}
+function subcategoriesFor(cat){
+  categoryStore();
+  const set = new Set(state.subcategories[cat]||[]);
+  state.items.forEach(i=>{ if(i.category===cat && i.subcategory) set.add(i.subcategory); });
+  return Array.from(set).sort((a,b)=>a.localeCompare(b));
+}
+// Saves a new category / subcategory so it's offered from now on.
+function rememberCategory(cat, sub){
+  categoryStore();
+  cat = String(cat||"").trim(); sub = String(sub||"").trim();
+  if(!cat) return;
+  const known = allCategories().find(c=>c.toLowerCase()===cat.toLowerCase());
+  if(!known) state.customCategories.push(cat);
+  const c = known || cat;
+  if(sub){
+    if(!Array.isArray(state.subcategories[c])) state.subcategories[c] = [];
+    if(!state.subcategories[c].some(s=>s.toLowerCase()===sub.toLowerCase())) state.subcategories[c].push(sub);
+  }
+  return c;
+}
+// Category typed under "Other" wins; matches an existing one case-insensitively.
+function resolveCategory(f){
+  let c = f.category==="Other" && (f.customCategory||"").trim() ? f.customCategory.trim() : f.category;
+  const known = allCategories().find(x=>x.toLowerCase()===String(c||"").toLowerCase());
+  return known || c || "Other";
+}
+function categoryLabel(item){ return (item.category||"Other") + (item.subcategory ? " › " + item.subcategory : ""); }
+function categoryContext(excludeId){
+  return { categories: allCategories(), subcategories: Object.assign({}, ...allCategories().map(c=>({ [c]: subcategoriesFor(c) }))),
+    examples: state.items.filter(i=>i.id!==excludeId).map(i=>({ name: i.name, category: i.category, subcategory: i.subcategory||"" })) };
+}
+function suggestCategoryFor(name, excludeId){
+  if(!window.RestockMatcher || !name) return null;
+  return RestockMatcher.suggestCategory(name, categoryContext(excludeId));
+}
+// For items created automatically (email orders): use a confident guess.
+function autoCategoryFields(name, fallback){
+  const s = suggestCategoryFor(name);
+  return s && s.confidence>=0.8 ? { category: s.category, subcategory: s.subcategory||"" } : { category: fallback||"Other", subcategory: "" };
+}
+// Form state shape: { category, customCategory, subcategory, catTouched }
+function categoryFormInit(cat, sub){
+  const known = allCategories().includes(cat);
+  return { category: known ? cat : (cat ? "Other" : allCategories()[0]), customCategory: known ? "" : (cat||""), subcategory: sub||"" };
+}
+function categoryFieldsHTML(p, f){
+  const cats = allCategories();
+  const cur = resolveCategory(f);
+  return `
+    <div class="field">
+      <label>Category</label>
+      <select id="${p}-category">${cats.map(c=>`<option value="${escapeAttr(c)}" ${f.category===c?"selected":""}>${escapeHTML(c==="Other"?"Other / new category…":c)}</option>`).join("")}</select>
+      <div class="hint cat-auto" id="${p}-catAuto" style="margin:5px 0 0;${f.catAutoNote?"":"display:none;"}">${escapeHTML(f.catAutoNote||"")}</div>
+    </div>
+    <div class="field" id="${p}-customWrap" style="${f.category==="Other"?"":"display:none;"}">
+      <label>New category name</label>
+      <input type="text" id="${p}-customCategory" value="${escapeAttr(f.customCategory||"")}" placeholder="e.g. Toys — saved for next time">
+    </div>
+    <div class="field">
+      <label>Subcategory <span class="dim" style="font-weight:400;">(optional)</span></label>
+      <input type="text" id="${p}-subcategory" list="${p}-subList" value="${escapeAttr(f.subcategory||"")}" placeholder="e.g. Slime Mart">
+      <datalist id="${p}-subList">${subcategoriesFor(cur).map(s=>`<option value="${escapeAttr(s)}">`).join("")}</datalist>
+    </div>`;
+}
+// Wires the control without re-rendering the form (so typing never loses focus).
+function bindCategoryFields(p, f){
+  const sel = document.getElementById(p+"-category");
+  const custom = document.getElementById(p+"-customCategory");
+  const sub = document.getElementById(p+"-subcategory");
+  const refreshSubs = ()=>{ const dl = document.getElementById(p+"-subList"); if(dl) dl.innerHTML = subcategoriesFor(resolveCategory(f)).map(s=>`<option value="${escapeAttr(s)}">`).join(""); };
+  if(sel) sel.addEventListener("change", ()=>{
+    f.category = sel.value; f.catTouched = true; f.catAutoNote = "";
+    const n = document.getElementById(p+"-catAuto"); if(n) n.style.display = "none";
+    const w = document.getElementById(p+"-customWrap"); if(w) w.style.display = f.category==="Other" ? "" : "none";
+    if(f.category==="Other" && custom) custom.focus();
+    refreshSubs();
+  });
+  if(custom) custom.addEventListener("input", ()=>{ f.customCategory = custom.value; f.catTouched = true; refreshSubs(); });
+  if(sub) sub.addEventListener("input", ()=>{ f.subcategory = sub.value; f.subTouched = true; });
+}
+// Called as the name is typed: picks the category if confident and the
+// person hasn't chosen one themselves.
+function autoPickCategory(p, f, name){
+  if(f.catTouched) return;
+  const s = suggestCategoryFor(name, f.itemId);
+  const sel = document.getElementById(p+"-category");
+  const note = document.getElementById(p+"-catAuto");
+  if(!s || s.confidence < 0.8){ if(note && f.catAutoNote){ f.catAutoNote = ""; note.style.display = "none"; } return; }
+  f.category = allCategories().includes(s.category) ? s.category : "Other";
+  f.customCategory = f.category==="Other" ? s.category : "";
+  if(!f.subTouched) f.subcategory = s.subcategory || "";
+  f.catAutoNote = "Auto-selected: " + s.reason;
+  if(sel) sel.value = f.category;
+  const w = document.getElementById(p+"-customWrap"); if(w) w.style.display = f.category==="Other" ? "" : "none";
+  const ci = document.getElementById(p+"-customCategory"); if(ci) ci.value = f.customCategory;
+  const si = document.getElementById(p+"-subcategory"); if(si && !f.subTouched) si.value = f.subcategory;
+  const dl = document.getElementById(p+"-subList"); if(dl) dl.innerHTML = subcategoriesFor(resolveCategory(f)).map(x=>`<option value="${escapeAttr(x)}">`).join("");
+  if(note){ note.textContent = f.catAutoNote; note.style.display = ""; }
+}
+// Final values for saving; remembers anything new.
+function commitCategory(f){
+  const cat = rememberCategory(resolveCategory(f), f.subcategory) || resolveCategory(f);
+  return { category: cat, subcategory: String(f.subcategory||"").trim() };
+}
+function debounce(fn, ms){ let t; return (...a)=>{ clearTimeout(t); t = setTimeout(()=>fn(...a), ms); }; }
+
+/* ============================================================
    ADD PURCHASE
    ============================================================ */
 
 let addFormState = null;
 function freshAddForm(){
   return {
-    name:"", category: CATEGORIES[0], customCategory:"",
+    name:"", category: allCategories()[0], customCategory:"", subcategory:"", catTouched:false, subTouched:false, catAutoNote:"",
     quantity:1, price:"", retailer:"", date: todayISO(), notes:"",
     isPreorder:false, expectedArrival:"", paymentMade:true, image:null, purchaseMethod:"online"
   };
@@ -2027,17 +2243,7 @@ function addFormHTML(){
         <label>What did you buy?</label>
         <input type="text" id="f-name" value="${escapeAttr(f.name)}" placeholder="e.g. Charizard VMAX Booster Box">
       </div>
-      <div class="field">
-        <label>Category</label>
-        <select id="f-category">
-          ${CATEGORIES.map(c=>`<option value="${c}" ${f.category===c?"selected":""}>${c}</option>`).join("")}
-        </select>
-      </div>
-      ${f.category==="Other" ? `
-      <div class="field">
-        <label>Custom category</label>
-        <input type="text" id="f-customCategory" value="${escapeAttr(f.customCategory)}">
-      </div>` : `<div></div>`}
+      ${categoryFieldsHTML("f", f)}
     </div>
 
     <div class="section-title">Purchase Details</div>
@@ -2118,9 +2324,9 @@ function attachAddEvents(){
   const f = addFormState;
   const byId = id => document.getElementById(id);
 
-  byId("f-name").addEventListener("input", e=>{ f.name = e.target.value; refreshSaveBtn(); });
-  byId("f-category").addEventListener("change", e=>{ f.category = e.target.value; renderView(); });
-  if(byId("f-customCategory")) byId("f-customCategory").addEventListener("input", e=>{ f.customCategory = e.target.value; });
+  const autoCat = debounce(()=>autoPickCategory("f", f, f.name), 250);
+  byId("f-name").addEventListener("input", e=>{ f.name = e.target.value; refreshSaveBtn(); autoCat(); });
+  bindCategoryFields("f", f);
 
   byId("qtyMinus").addEventListener("click", ()=>{ f.quantity = Math.max(1, f.quantity-1); renderView(); });
   byId("qtyPlus").addEventListener("click", ()=>{ f.quantity += 1; renderView(); });
@@ -2202,8 +2408,9 @@ function updateAddTotalDisplay(){
 function savePurchase(){
   const f = addFormState;
   if(f.name.trim()==="") return;
-  const effCat = f.category==="Other" && f.customCategory.trim() ? f.customCategory.trim() : f.category;
-  const name = f.name.trim();
+  const cat = commitCategory(f);
+  const effCat = cat.category;
+  const name = canonicalName(f.name.trim());
   const retailer = f.retailer.trim();
   const quantity = f.quantity;
   const price = parseFloat(f.price)||0;
@@ -2237,7 +2444,7 @@ function savePurchase(){
   const item = {
     id: uid(),
     name,
-    category: effCat,
+    category: effCat, subcategory: cat.subcategory || "",
     quantityPurchased: quantity,
     purchasePricePerUnit: price,
     retailer,
@@ -2296,7 +2503,7 @@ function stockListHTML(){
       </div>
       <select id="stockCategoryFilterSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
         <option ${ui.stockCategoryFilter==="All"?"selected":""}>All</option>
-        ${CATEGORIES.map(c=>`<option ${ui.stockCategoryFilter===c?"selected":""}>${c}</option>`).join("")}
+        ${allCategories().map(c=>`<option value="${escapeAttr(c)}" ${ui.stockCategoryFilter===c?"selected":""}>${escapeHTML(c)}</option>${subcategoriesFor(c).map(sc=>`<option value="${escapeAttr(c+"::"+sc)}" ${ui.stockCategoryFilter===c+"::"+sc?"selected":""}>&nbsp;&nbsp;› ${escapeHTML(sc)}</option>`).join("")}`).join("")}
       </select>
       <div class="search-bar">
         ${ICONS.search}
@@ -2311,21 +2518,62 @@ function stockListHTML(){
 }
 
 /* ============================================================
-   MARKET PRICES (eBay)
+   MARKET PRICES — from your own recent sales (no eBay API)
+   A product's market price is the average price of its most recent
+   recorded sales (all stock batches with the same name count as one
+   product). You can type a price on any item to override it.
    ============================================================ */
 
-function marketUnitPrice(item){
-  return (item && item.marketPrice>0) ? item.marketPrice : null;
+function marketSettings(){
+  if(!state.marketSettings || typeof state.marketSettings!=="object") state.marketSettings = {};
+  const m = state.marketSettings;
+  if(!(m.sampleSize>0)) m.sampleSize = 5;
+  if(!(m.maxAgeDays>=0)) m.maxAgeDays = 120;
+  return m;
 }
-function marketQueryFor(item){
-  return (item.marketQuery && item.marketQuery.trim()) || item.name;
+function productKey(name){ return window.RestockMatcher ? RestockMatcher.groupKey(name) : String(name||"").toLowerCase().trim(); }
+// Sales of every batch of the same product, newest first, as price per unit.
+// Built for all products in one pass and reused until the next save/render.
+var _productSalesCache = null;
+function productSales(item){
+  if(!_productSalesCache){
+    _productSalesCache = new Map();
+    state.items.forEach(it=>{
+      const k = productKey(it.name);
+      if(!_productSalesCache.has(k)) _productSalesCache.set(k, []);
+      const arr = _productSalesCache.get(k);
+      (it.sales||[]).forEach(s=>{ if(s.quantitySold>0 && saleRevenue(s)>0) arr.push({ date: s.saleDate, qty: s.quantitySold, unit: saleRevenue(s)/s.quantitySold, platform: s.platform||"" }); });
+    });
+    _productSalesCache.forEach(arr=>arr.sort((a,b)=>String(b.date||"").localeCompare(String(a.date||""))));
+  }
+  return _productSalesCache.get(productKey(item.name)) || [];
+}
+// Average of the last N sales (weighted by quantity). Sales older than the
+// age limit are only used if there's nothing newer, and are flagged stale.
+function salesMarketPrice(item){
+  const m = marketSettings();
+  const all = productSales(item);
+  if(!all.length) return null;
+  const cutoff = m.maxAgeDays ? new Date(Date.now() - m.maxAgeDays*864e5).toISOString().slice(0,10) : "";
+  const recent = cutoff ? all.filter(s=>String(s.date||"")>=cutoff) : all;
+  const pool = (recent.length ? recent : all).slice(0, m.sampleSize);
+  const units = pool.reduce((t,s)=>t+s.qty,0);
+  const price = pool.reduce((t,s)=>t+s.unit*s.qty,0)/units;
+  return { price: round4(price), count: pool.length, units, low: Math.min(...pool.map(s=>s.unit)), high: Math.max(...pool.map(s=>s.unit)),
+    from: pool[pool.length-1].date, to: pool[0].date, stale: !recent.length && !!cutoff, sales: pool };
+}
+function marketUnitPrice(item){
+  if(!item) return null;
+  if(item.marketSource==="manual" && item.marketPrice>0) return item.marketPrice;
+  const s = salesMarketPrice(item);
+  return s ? s.price : null;
 }
 function marketSourceLabel(item){
-  return item.marketSource==="sold" ? "eBay sold" : item.marketSource==="listed" ? "eBay listed (asking)" : item.marketSource==="manual" ? "Manual" : "";
+  if(item.marketSource==="manual" && item.marketPrice>0) return "Set by you";
+  const s = salesMarketPrice(item);
+  return s ? `Average of your last ${s.count} sale${s.count===1?"":"s"}${s.stale?" (older than "+marketSettings().maxAgeDays+" days)":""}` : "";
 }
 // Value of what's still in stock at market price, next to what it cost.
-// Only items that actually have a market price count, so coverage is
-// reported alongside — a total over 3 of 40 items shouldn't look complete.
 function marketValueSummary(){
   const live = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0);
   const priced = live.filter(i=>marketUnitPrice(i));
@@ -2334,291 +2582,324 @@ function marketValueSummary(){
   return { value, cost, profit: value-cost, roi: cost>0 ? ((value-cost)/cost)*100 : 0, pricedCount: priced.length, liveCount: live.length };
 }
 
-function applyMarketResult(item, res){
-  const today = todayISO();
-  const prev = item.marketPrice || null;
-  item.marketPrice = res.median;
-  item.marketLow = res.low; item.marketHigh = res.high; item.marketCount = res.count;
-  item.marketSource = res.source;
-  item.marketUpdated = new Date().toISOString();
-  item.marketPrev = prev && prev!==res.median ? prev : (item.marketPrev || null);
-  if(!Array.isArray(item.marketHistory)) item.marketHistory = [];
-  const last = item.marketHistory[item.marketHistory.length-1];
-  if(last && last.d===today) last.p = res.median; else item.marketHistory.push({d:today, p:res.median});
-  if(item.marketHistory.length>60) item.marketHistory = item.marketHistory.slice(-60);
-}
-
-// Looks up one query; returns {ok,...}. Rejects a result in a different
-// currency to the one the app displays, since values aren't converted.
-async function marketLookupChecked(query){
-  if(!window.marketAPI) return { ok:false, error:"Market prices need the desktop app." };
-  const res = await window.marketAPI.lookup(query);
-  if(res.ok && res.currency && state.displayCurrency && res.currency!==state.displayCurrency){
-    return { ok:false, error:`eBay returned ${res.currency} but the app is set to ${state.displayCurrency}. Change the app currency or the eBay marketplace.` };
-  }
-  return res;
-}
-
-async function refreshItemMarketPrice(item){
-  const res = await marketLookupChecked(marketQueryFor(item));
-  if(!res.ok) return res;
-  item.marketLock = false;
-  applyMarketResult(item, res);
-  saveState();
-  return res;
-}
-
-let marketRefreshing = false;
-async function refreshAllMarketPrices(){
-  if(marketRefreshing) return;
-  const cfg = window.marketAPI ? await window.marketAPI.getConfig() : null;
-  if(!cfg || !cfg.configured){ openMarketSettingsModal(); return; }
-  const items = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0 && !i.marketLock);
-  if(!items.length){ showToast("Nothing in stock to price"); return; }
-  marketRefreshing = true;
-  const cache = {};
-  let done=0, updated=0, failed=0, lastError="";
-  for(const item of items){
-    const q = marketQueryFor(item);
-    const key = q.trim().toLowerCase();
-    let res = cache[key];
-    if(!res){
-      res = await marketLookupChecked(q);
-      cache[key] = res;
-      await new Promise(r=>setTimeout(r,350)); // stay well inside eBay's rate limits
-    }
-    done++;
-    if(res.ok){ applyMarketResult(item, res); updated++; }
-    else { failed++; lastError = res.error||""; }
-    if(done%5===0) showToast(`Updating market prices… ${done}/${items.length}`);
-  }
-  marketRefreshing = false;
-  saveState();
-  showToast(failed ? `Priced ${updated} of ${items.length}. ${lastError}` : `Market prices updated for ${updated} item${updated===1?"":"s"}`, failed?"close":undefined);
-  renderView();
-}
-
 function marketDashboardHTML(){
   const m = marketValueSummary();
   if(m.pricedCount===0){
     return `
     <div class="card" style="padding:14px 18px;margin-top:14px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
       <div style="flex:1;min-width:220px;">
-        <div style="font-weight:700;font-size:13.5px;">Track what your stock is worth</div>
-        <div class="hint" style="margin:3px 0 0;">Pull market prices from eBay to see your stock's current value and unrealised profit here.</div>
+        <div style="font-weight:600;font-size:13.5px;">What your stock is worth</div>
+        <div class="hint" style="margin:3px 0 0;">Appears once a product has sold at least once — its market price is the average of your recent sales. You can also set a price on any item.</div>
       </div>
-      <button class="btn-small" id="marketSetupBtn">Set Up Market Prices</button>
     </div>`;
   }
-  const tip = `${m.pricedCount} of ${m.liveCount} in-stock products have a market price. Before selling fees and postage.`;
-  // Money currently tied up in orders that are paid for but haven't arrived
-  // yet: confirmed/shipped orders that aren't delivered or cancelled, minus
-  // preorders that haven't been charged yet (Pokémon Center bills on
-  // dispatch, so that money hasn't actually left). Once an order is
-  // delivered it becomes stock, so it drops out of this and into Stock
-  // Market Value instead.
-  const tiedUpOrders = state.pendingOrders.filter(p =>
-    p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center"
-  );
-  // Imports that are paid for but haven't landed yet count as tied-up money
-  // too (item cost + duty/VAT/reshipper fees), on the same basis as orders.
-  const importsOutstanding = importsOutstandingValue();
-  const outstandingImportCount = (state.importItems||[]).filter(d=>!d.delivered && importRemainingQty(d)>0).length;
-  const tiedUp = tiedUpOrders.reduce((s,p)=>s+(p.price||0),0) + importsOutstanding;
-  const tiedUpCount = tiedUpOrders.length + outstandingImportCount;
-  const tiedTip = `${tiedUpCount} undelivered order${tiedUpCount===1?"":"s"}/import${tiedUpCount===1?"":"s"} paid for but not yet arrived${importsOutstanding>0?` (incl. ${fmtMoney(importsOutstanding)} in imports)`:""}. Excludes preorders not yet charged. Becomes stock value once delivered.`;
+  const tip = `${m.pricedCount} of ${m.liveCount} in-stock products have a market price (average of your recent sales, or one you set). Before fees and postage.`;
   return `
-    <div class="stat-grid" style="margin-top:14px;">
+    <div class="card kpi-strip">
       ${statCard("layers","Stock Market Value", fmtMoney(m.value), "var(--cyan)", "var(--cyan-bg)", tip)}
       ${statCard("trend","Unrealised Profit", (m.profit>=0?"+":"")+fmtMoney(m.profit), m.profit>=0?"var(--green)":"var(--red)", m.profit>=0?"var(--green-bg)":"var(--red-bg)", tip)}
-      ${statCard("cart","Tied Up in Orders", fmtMoney(tiedUp), "var(--gold)", "var(--gold-bg)", tiedTip)}
-    </div>
-    <div style="display:flex;align-items:center;gap:10px;margin-top:6px;flex-wrap:wrap;">
-      <span class="hint" style="margin:0;">${m.pricedCount} of ${m.liveCount} products priced · at cost ${fmtMoney(m.cost)} · before fees</span>
-      <button class="btn-small" id="marketRefreshAllBtn" style="margin-left:auto;">Refresh Prices</button>
+      ${statCard("percent","Products Priced", m.pricedCount+" of "+m.liveCount, "var(--violet)", "var(--violet-bg)", "Products without a price haven't sold yet and have no price set")}
     </div>`;
 }
 
 function marketItemCardHTML(item){
   const price = marketUnitPrice(item);
+  const sm = salesMarketPrice(item);
+  const manual = item.marketSource==="manual" && item.marketPrice>0;
   const cost = item.purchasePricePerUnit;
   const diff = price ? price-cost : null;
-  const updated = item.marketUpdated ? new Date(item.marketUpdated).toLocaleDateString(undefined,{month:"short",day:"numeric"}) : "";
-  const caveat = item.marketSource==="listed" ? `<div class="hint" style="margin:6px 0 0;">Based on current asking prices — your eBay account doesn't have access to sold data, so this tends to run higher than what things actually sell for.</div>` : "";
   return `
     <div class="section-title">Market Price</div>
     <div class="card" style="padding:16px 18px;">
       ${price ? `
-      <div class="card kv-card" style="box-shadow:none;">
+      <div class="card kv-card" style="box-shadow:none;border:none;">
         ${kvRow("Market price (each)", fmtMoney(price))}
         ${kvRow("You paid (each)", fmtMoney(cost))}
         ${kvRow("Difference", (diff>=0?"+":"")+fmtMoney(diff)+(cost>0?` (${diff>=0?"+":""}${((diff/cost)*100).toFixed(0)}%)`:""), diff>=0?"var(--green)":"var(--red)")}
         ${qtyRemaining(item)>0 ? kvRow(`Unrealised (${qtyRemaining(item)} left)`, (diff>=0?"+":"")+fmtMoney(diff*qtyRemaining(item)), diff>=0?"var(--green)":"var(--red)") : ""}
-        ${item.marketLow!=null && item.marketSource!=="manual" ? kvRow("Range", `${fmtMoney(item.marketLow)} – ${fmtMoney(item.marketHigh)} · ${item.marketCount} ${item.marketSource==="sold"?"sales":"listings"}`) : ""}
-        ${kvRow("Source", marketSourceLabel(item)+(updated?` · ${updated}`:""))}
-        ${item.marketPrev ? kvRow("Previous", fmtMoney(item.marketPrev)) : ""}
-      </div>
-      ${caveat}` : `<div class="hint" style="margin:0 0 10px;">No market price yet.</div>`}
-      <div class="field" style="margin-top:12px;">
-        <label>eBay search term</label>
-        <input type="text" id="marketQueryInput" value="${escapeAttr(item.marketQuery||"")}" placeholder="${escapeAttr(item.name)}">
-        <div class="hint" style="margin:4px 0 0;">Leave blank to search by the item name. Shorter, more exact terms match better.</div>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
-        <button class="btn-small" id="marketRefreshBtn">Look Up on eBay</button>
-        <div class="field" style="margin:0;width:120px;"><label>Or set manually</label><input type="number" id="marketManualInput" step="0.01" min="0" placeholder="0.00" value="${item.marketSource==="manual" && price ? price : ""}"></div>
+        ${kvRow("Source", marketSourceLabel(item))}
+        ${sm && !manual ? kvRow("Range", `${fmtMoney(sm.low)} – ${fmtMoney(sm.high)} · ${formatDate(sm.from)} to ${formatDate(sm.to)}`) : ""}
+        ${sm && manual ? kvRow("Your recent sales average", fmtMoney(sm.price)) : ""}
+      </div>` : `<div class="hint" style="margin:0 0 10px;">No market price yet — it appears after this product's first sale, or set one below.</div>`}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:10px;">
+        <div class="field" style="margin:0;width:140px;"><label>Set price manually</label><input type="number" id="marketManualInput" step="0.01" min="0" placeholder="0.00" value="${manual ? item.marketPrice : ""}"></div>
         <button class="btn-small" id="marketManualSaveBtn">Save Price</button>
-        ${price ? `<button class="btn-small" id="marketClearBtn" style="border-color:var(--red);color:var(--red);">Clear</button>` : ""}
+        ${manual ? `<button class="btn-small" id="marketClearBtn">Use sales average instead</button>` : ""}
       </div>
     </div>`;
 }
 
 function attachMarketItemEvents(item){
-  const q = document.getElementById("marketQueryInput");
-  if(q) q.addEventListener("change", e=>{ item.marketQuery = e.target.value.trim(); saveState(); });
-  const refresh = document.getElementById("marketRefreshBtn");
-  if(refresh) refresh.addEventListener("click", async ()=>{
-    const cfg = window.marketAPI ? await window.marketAPI.getConfig() : null;
-    if(!cfg || !cfg.configured){ openMarketSettingsModal(); return; }
-    if(q) item.marketQuery = q.value.trim();
-    refresh.disabled = true; refresh.textContent = "Looking up…";
-    const res = await refreshItemMarketPrice(item);
-    if(!res.ok){ showToast(res.error||"Lookup failed","close"); refresh.disabled=false; refresh.textContent="Look Up on eBay"; return; }
-    showToast(`Market price ${fmtMoney(res.median)} (${res.source==="sold"?"sold":"listed"}, ${res.count})`);
-    render();
-  });
   const save = document.getElementById("marketManualSaveBtn");
   if(save) save.addEventListener("click", ()=>{
     const v = parseFloat(document.getElementById("marketManualInput").value);
     if(isNaN(v) || v<=0){ showToast("Enter a price","close"); return; }
-    if(q) item.marketQuery = q.value.trim();
-    applyMarketResult(item, { median:v, low:null, high:null, count:0, source:"manual" });
-    item.marketLow = null; item.marketHigh = null;
-    item.marketLock = true; // a price you typed isn't overwritten by Refresh All
+    item.marketPrice = round4(v); item.marketSource = "manual"; item.marketUpdated = new Date().toISOString();
     saveState(); showToast("Market price saved"); render();
   });
   const clear = document.getElementById("marketClearBtn");
   if(clear) clear.addEventListener("click", ()=>{
-    ["marketPrice","marketLow","marketHigh","marketCount","marketSource","marketUpdated","marketPrev","marketLock"].forEach(k=>{ delete item[k]; });
+    ["marketPrice","marketLow","marketHigh","marketCount","marketSource","marketUpdated","marketPrev","marketLock","marketQuery","marketHistory"].forEach(k=>{ delete item[k]; });
     saveState(); render();
   });
 }
 
 function openMarketSettingsModal(){
+  const m = marketSettings();
   const root = document.getElementById("modalRoot");
   root.innerHTML = `
     <div class="modal-backdrop open" id="marketSettingsBackdrop">
-      <div class="modal" style="width:480px;">
-        <div class="modal-header"><h2>Market Prices (eBay)</h2><button class="icon-btn" id="closeMarketSettings">${ICONS.close}</button></div>
-        <div class="modal-body" id="marketSettingsBody"><div class="hint">Loading…</div></div>
+      <div class="modal" style="width:440px;">
+        <div class="modal-header"><h2>Market prices</h2><button class="icon-btn" id="closeMarketSettings">${ICONS.close}</button></div>
+        <div class="modal-body">
+          <div class="hint" style="margin:0 0 14px;">Each product's market price is the average of your most recent sales of it (every batch with the same name counts). Type a price on an item to override it.</div>
+          <div class="form-grid" style="margin-top:0;">
+            <div class="field"><label>Sales to average</label><input type="number" id="mkSample" min="1" max="50" value="${m.sampleSize}"></div>
+            <div class="field"><label>Prefer sales from the last (days)</label><input type="number" id="mkAge" min="0" value="${m.maxAgeDays}"></div>
+          </div>
+          <div class="hint" style="margin:-6px 0 14px;">Older sales are only used when there's nothing newer, and are marked as old. 0 days = no limit.</div>
+          <button class="btn-primary block" id="mkSaveBtn">Save</button>
+        </div>
       </div>
     </div>`;
   document.getElementById("closeMarketSettings").addEventListener("click", ()=>{ root.innerHTML=""; });
-  if(!window.marketAPI){ document.getElementById("marketSettingsBody").innerHTML = `<div class="hint">Market prices need the desktop app.</div>`; return; }
-  window.marketAPI.getConfig().then(cfg=>{
-    const body = document.getElementById("marketSettingsBody");
-    if(!body) return;
-    body.innerHTML = `
-      <div class="hint" style="margin:0 0 12px;">Uses eBay's official developer API with your own free keys. Create a developer account at developer.ebay.com, make a <strong>Production</strong> keyset, and paste the App ID and Cert ID here. The Cert ID is stored encrypted on this computer.</div>
-      <div class="hint" style="margin:0 0 12px;">With a standard account you get current <strong>listed</strong> (asking) prices. Real <strong>sold</strong> prices come from eBay's Marketplace Insights API, which eBay only enables for approved accounts — if yours is approved, the app uses it automatically.</div>
-      <div class="field"><label>App ID (Client ID)</label><input type="text" id="mk-appId" value="${escapeAttr(cfg.appId||"")}" autocomplete="off"></div>
-      <div class="field"><label>Cert ID (Client Secret)</label><input type="password" id="mk-certId" placeholder="${cfg.configured ? "Saved — leave blank to keep" : ""}" autocomplete="off"></div>
-      <div class="field"><label>Marketplace</label>
-        <select id="mk-marketplace">
-          ${[["EBAY_GB","eBay UK"],["EBAY_US","eBay US"],["EBAY_DE","eBay Germany"],["EBAY_AU","eBay Australia"],["EBAY_CA","eBay Canada"]].map(([v,l])=>`<option value="${v}" ${cfg.marketplace===v?"selected":""}>${l}</option>`).join("")}
-        </select>
-      </div>
-      <div style="display:flex;gap:8px;margin-top:6px;">
-        <button class="btn-primary" id="mkSaveBtn" style="flex:1;">Save</button>
-        ${cfg.configured ? `<button class="btn-small" id="mkClearBtn" style="border-color:var(--red);color:var(--red);">Remove Keys</button>` : ""}
-      </div>`;
-    document.getElementById("mkSaveBtn").addEventListener("click", async ()=>{
-      const r = await window.marketAPI.saveConfig({
-        appId: document.getElementById("mk-appId").value,
-        certId: document.getElementById("mk-certId").value,
-        marketplace: document.getElementById("mk-marketplace").value
-      });
-      if(!r.ok){ showToast(r.error||"Couldn't save","close"); return; }
-      showToast("Saved — now use Refresh Prices");
-      root.innerHTML = "";
-      if(ui.tab==="dashboard") renderView();
-    });
-    const clr = document.getElementById("mkClearBtn");
-    if(clr) clr.addEventListener("click", async ()=>{ await window.marketAPI.clearConfig(); showToast("Keys removed"); openMarketSettingsModal(); });
+  document.getElementById("mkSaveBtn").addEventListener("click", ()=>{
+    m.sampleSize = Math.max(1, Math.min(50, parseInt(document.getElementById("mkSample").value,10)||5));
+    m.maxAgeDays = Math.max(0, parseInt(document.getElementById("mkAge").value,10)||0);
+    saveState(); root.innerHTML = ""; showToast("Saved"); renderView();
   });
 }
 
-function filteredStock(){
-  return state.items.filter(i => !i.isPreorder)
-    .filter(i => ui.stockFilter==="In Stock" ? !isSoldOut(i) : isSoldOut(i))
-    .filter(i => ui.stockCategoryFilter==="All" || i.category===ui.stockCategoryFilter)
-    .filter(i => !ui.search || i.name.toLowerCase().includes(ui.search.toLowerCase()));
+/* ---- Stock list: one row per product (batches grouped), select & merge ---- */
+// A merged-away name maps to the name it was merged into, so stock that
+// arrives later under the old name joins the right product automatically.
+function canonicalName(name){
+  const n = String(name||"").trim();
+  const map = state.nameAliases || {};
+  let target = map[productKey(n)], hops = 0;
+  while(target && map[productKey(target)] && productKey(map[productKey(target)])!==productKey(target) && hops++<5) target = map[productKey(target)];
+  return target || n;
 }
+function productGroups(){
+  const map = new Map();
+  state.items.filter(i=>!i.isPreorder).forEach(i=>{
+    const k = productKey(i.name);
+    if(!map.has(k)) map.set(k, { key: k, items: [] });
+    map.get(k).items.push(i);
+  });
+  const groups = [];
+  map.forEach(g=>{
+    g.items.sort((a,b)=>String(a.purchaseDate||"").localeCompare(String(b.purchaseDate||"")));
+    const lead = g.items[g.items.length-1];
+    g.name = lead.name; g.category = lead.category; g.subcategory = lead.subcategory || "";
+    g.left = g.items.reduce((s,i)=>s+qtyRemaining(i),0);
+    g.bought = g.items.reduce((s,i)=>s+i.quantityPurchased,0);
+    g.cost = g.items.reduce((s,i)=>s+totalCost(i),0);
+    g.sold = g.items.reduce((s,i)=>s+qtySold(i),0);
+    g.profit = g.items.reduce((s,i)=>s+profit(i),0);
+    g.market = marketUnitPrice(lead);
+    g.avgCost = g.bought ? g.cost/g.bought : 0;
+    g.lastDate = lead.purchaseDate || "";
+    groups.push(g);
+  });
+  return groups.sort((a,b)=>String(b.lastDate).localeCompare(String(a.lastDate)));
+}
+function filteredStockGroups(){
+  const q = (ui.search||"").toLowerCase();
+  return productGroups()
+    .filter(g => ui.stockFilter==="In Stock" ? g.left>0 : g.left<=0)
+    .filter(g => { const f = ui.stockCategoryFilter; if(!f || f==="All") return true; const [c, sc] = f.split("::"); return g.items.some(i=>i.category===c && (!sc || i.subcategory===sc)); })
+    .filter(g => !q || g.items.some(i=>i.name.toLowerCase().includes(q)));
+}
+// kept for anything else that wants the flat batch list
+function filteredStock(){ return filteredStockGroups().flatMap(g=>g.items); }
+
+// Long lists are drawn in pages so thousands of rows never freeze the window.
+const LIST_PAGE = 150;
+let listLimit = { stock: LIST_PAGE, sold: LIST_PAGE };
+function showMoreHTML(kind, shown, total){
+  return total>shown ? `<div style="text-align:center;margin-top:12px;"><button class="btn-small" data-show-more="${kind}">Show ${Math.min(LIST_PAGE*2, total-shown)} more · ${total-shown} not shown</button></div>` : "";
+}
+function stockSel(){ if(!(ui.stockSelected instanceof Set)) ui.stockSelected = new Set(); return ui.stockSelected; }
+function stockExpanded(){ if(!(ui.stockExpanded instanceof Set)) ui.stockExpanded = new Set(); return ui.stockExpanded; }
 
 function stockResultsHTML(){
-  const filtered = filteredStock();
-
-  if(filtered.length===0){
-    return `
+  const all = filteredStockGroups();
+  const groups = all.slice(0, listLimit.stock);
+  const sel = stockSel(), exp = stockExpanded();
+  // drop selections that are no longer visible
+  Array.from(sel).forEach(k=>{ if(!all.some(g=>g.key===k)) sel.delete(k); });
+  const lm = state.lastMerge && !state.lastMerge.undone && (Date.now()-new Date(state.lastMerge.at).getTime() < 10*60*1000) ? state.lastMerge : null;
+  if(groups.length===0){
+    return `${lm ? mergeUndoBarHTML(lm) : ""}
       <div class="empty-state">
         ${ICONS.empty}
-        <div class="t">${ui.stockFilter==="In Stock" ? "No stock yet" : "Nothing sold yet"}</div>
-        <div class="d">${ui.stockFilter==="In Stock" ? "Items you add will show up here." : "Sold items will appear here."}</div>
-      </div>
-    `;
+        <div class="t">${ui.stockFilter==="In Stock" ? "No stock yet" : "Nothing sold out yet"}</div>
+        <div class="d">${ui.stockFilter==="In Stock" ? "Items you add will show up here." : "Products you've sold every unit of will appear here."}</div>
+      </div>`;
   }
+  const row = (g)=>{
+    const multi = g.items.length>1;
+    const style = CAT_STYLES[g.category]||CAT_STYLES.Other;
+    const lead = g.items[g.items.length-1];
+    const names = new Set(g.items.map(i=>i.name)).size;
+    return `<tr class="grp-row${sel.has(g.key)?" selected":""}" data-group="${escapeAttr(g.key)}" ${multi?"":`data-id="${lead.id}"`}>
+      <td class="sel-cell"><input type="checkbox" data-sel="${escapeAttr(g.key)}" ${sel.has(g.key)?"checked":""} title="Select to merge"></td>
+      <td><div style="display:flex;align-items:center;gap:10px;">${itemThumb(lead,32)}<span style="font-weight:600;">${escapeHTML(g.name)}</span>
+        ${multi ? `<span class="batch-tag">${exp.has(g.key)?"▾":"▸"} ${g.items.length} batches${names>1?" · "+names+" names":""}</span>` : ""}
+        ${g.items.some(i=>i.notes && i.notes.includes("Auto-added from email sync")) ? `<span class="hint" style="margin:0;color:var(--gold);">needs review</span>` : ""}</div></td>
+      <td><span style="color:${style.fg};font-size:12px;font-weight:600;">${escapeHTML(g.category||"Other")}</span>${g.subcategory?`<span class="dim" style="font-size:12px;"> › ${escapeHTML(g.subcategory)}</span>`:""}</td>
+      <td class="mono dim">${g.left}/${g.bought}</td>
+      <td class="mono">${fmtMoney(g.cost)}${multi?`<div class="hint" style="margin:0;font-size:11px;">avg ${fmtMoney(g.avgCost)}</div>`:""}</td>
+      <td class="mono ${g.market ? (g.market>=g.avgCost?'pos':'neg') : 'dim'}">${g.market ? fmtMoney(g.market) : '—'}</td>
+      <td class="mono ${g.sold>0?(g.profit>=0?'pos':'neg'):'dim'}" style="text-align:right;">${g.sold>0 ? (g.profit>=0?'+':'')+fmtMoney(g.profit) : '—'}</td>
+    </tr>
+    ${multi && exp.has(g.key) ? g.items.map(i=>`<tr class="batch-row" data-id="${i.id}">
+      <td></td>
+      <td><div class="batch-name">${escapeHTML(i.name)} <span class="dim">· ${escapeHTML(i.retailer||"Unknown retailer")} · ${formatDate(i.purchaseDate)}</span></div></td>
+      <td></td>
+      <td class="mono dim">${qtyRemaining(i)}/${i.quantityPurchased}</td>
+      <td class="mono dim">${fmtMoney(totalCost(i))}<div class="hint" style="margin:0;font-size:11px;">${fmtMoney(i.purchasePricePerUnit)} each</div></td>
+      <td></td>
+      <td class="mono dim" style="text-align:right;">${qtySold(i)>0 ? (profit(i)>=0?'+':'')+fmtMoney(profit(i)) : '—'}</td>
+    </tr>`).join("") : ""}`;
+  };
   return `
+    ${lm ? mergeUndoBarHTML(lm) : ""}
+    ${sel.size ? `<div class="merge-bar"><span><strong>${sel.size}</strong> product${sel.size===1?"":"s"} selected</span>
+      <button class="btn-primary" id="mergeSelectedBtn" ${sel.size<2?"disabled title=\"Select at least 2 to merge\"":""}>Merge into one product</button>
+      <button class="btn-small" id="clearSelBtn">Clear</button></div>` : ""}
     <div class="card table-wrap" style="margin-top:14px;">
-      <table class="data-table">
-        <thead><tr><th>Item</th><th>Category</th><th>Left</th><th>Cost</th><th>Market</th><th style="text-align:right;">Profit</th></tr></thead>
-        <tbody>
-          ${filtered.map(i=>{
-            const style = CAT_STYLES[i.category]||CAT_STYLES.Other;
-            const p = profit(i);
-            return `<tr data-id="${i.id}">
-              <td><div style="display:flex;align-items:center;gap:10px;">${itemThumb(i,32)}<span style="font-weight:600;">${escapeHTML(i.name)}</span>${i.notes && i.notes.includes("Auto-added from email sync") ? `<span class="hint" style="margin:0;color:var(--gold);">needs review</span>` : ""}</div></td>
-              <td><span style="color:${style.fg};font-size:12px;font-weight:600;">${escapeHTML(i.category)}</span></td>
-              <td class="mono dim">${qtyRemaining(i)}/${i.quantityPurchased}</td>
-              <td class="mono">${fmtMoney(totalCost(i))}</td>
-              <td class="mono ${marketUnitPrice(i) ? (marketUnitPrice(i)>=i.purchasePricePerUnit?'pos':'neg') : 'dim'}" title="${marketUnitPrice(i) ? escapeAttr(marketSourceLabel(i)+' · per unit') : ''}">${marketUnitPrice(i) ? fmtMoney(marketUnitPrice(i)) : '—'}</td>
-              <td class="mono ${qtySold(i)>0?(p>=0?'pos':'neg'):'dim'}" style="text-align:right;">${qtySold(i)>0 ? (p>=0?'+':'')+fmtMoney(p) : '—'}</td>
-            </tr>`;
-          }).join("")}
-        </tbody>
+      <table class="data-table stock-table">
+        <thead><tr><th class="sel-cell"></th><th>Item</th><th>Category</th><th>Left</th><th>Cost</th><th>Market</th><th style="text-align:right;">Profit</th></tr></thead>
+        <tbody>${groups.map(row).join("")}</tbody>
       </table>
     </div>
+    ${showMoreHTML("stock", groups.length, all.length)}
+    <div class="hint" style="margin-top:10px;">Batches of the same product are shown together — click a row with batches to see them. Tick products that are really the same thing (retailers often name them differently) and merge them.</div>
   `;
+}
+function mergeUndoBarHTML(lm){
+  return `<div class="merge-bar done"><span>Merged ${lm.count} products into <strong>${escapeHTML(lm.newName)}</strong></span><button class="btn-small" id="undoMergeBtn">Undo</button></div>`;
 }
 
 function renderStockResults(){
   const container = document.getElementById("stockResultsContainer");
   if(!container) return;
   container.innerHTML = stockResultsHTML();
-  document.querySelectorAll("tr[data-id]").forEach(row=>{
+  bindStockRows();
+}
+function bindStockRows(){
+  const sel = stockSel(), exp = stockExpanded();
+  document.querySelectorAll("#stockResultsContainer input[data-sel]").forEach(cb=>{
+    cb.addEventListener("click", e=>e.stopPropagation());
+    cb.addEventListener("change", ()=>{ cb.checked ? sel.add(cb.dataset.sel) : sel.delete(cb.dataset.sel); renderStockResults(); });
+  });
+  document.querySelectorAll("#stockResultsContainer td.sel-cell").forEach(td=>td.addEventListener("click", e=>{ if(e.target===td){ e.stopPropagation(); const cb = td.querySelector("input"); if(cb){ cb.checked = !cb.checked; cb.dispatchEvent(new Event("change")); } } }));
+  document.querySelectorAll("#stockResultsContainer tr[data-group]").forEach(row=>{
+    row.addEventListener("click", ()=>{
+      if(row.dataset.id){ ui.detailItemId = row.dataset.id; render(); return; }
+      const k = row.dataset.group; exp.has(k) ? exp.delete(k) : exp.add(k); renderStockResults();
+    });
+  });
+  document.querySelectorAll("#stockResultsContainer tr.batch-row[data-id]").forEach(row=>{
     row.addEventListener("click", ()=>{ ui.detailItemId = row.dataset.id; render(); });
   });
+  const more = document.querySelector('[data-show-more="stock"]');
+  if(more) more.addEventListener("click", ()=>{ listLimit.stock += LIST_PAGE*2; renderStockResults(); });
+  const mb = document.getElementById("mergeSelectedBtn");
+  if(mb) mb.addEventListener("click", ()=>openMergeModal(Array.from(sel)));
+  const cl = document.getElementById("clearSelBtn");
+  if(cl) cl.addEventListener("click", ()=>{ sel.clear(); renderStockResults(); });
+  const um = document.getElementById("undoMergeBtn");
+  if(um) um.addEventListener("click", ()=>{ if(undoLastMerge()){ saveState(); showToast("Merge undone"); renderView(); } });
+}
+
+function openMergeModal(keys){
+  const groups = productGroups().filter(g=>keys.includes(g.key));
+  if(groups.length<2) return;
+  const names = Array.from(new Set(groups.flatMap(g=>g.items.map(i=>i.name))));
+  const totalLeft = groups.reduce((s,g)=>s+g.left,0), totalBought = groups.reduce((s,g)=>s+g.bought,0);
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `
+    <div class="modal-backdrop open" id="mergeBackdrop"><div class="modal" style="width:520px;">
+      <div class="modal-header"><h2>${ICONS.layers} Merge ${groups.length} products</h2><button class="icon-btn" id="mergeClose">${ICONS.close}</button></div>
+      <div class="modal-body">
+        <div class="hint" style="margin:0 0 12px;">${groups.reduce((s,g)=>s+g.items.length,0)} batches · ${totalLeft} left of ${totalBought} bought. Each batch keeps its own price, retailer and date, so profit and tax stay exact — they're just shown and sold as one product.</div>
+        <div class="field"><label>Name to keep</label>
+          <div class="merge-names">${names.map((n,ix)=>`<label class="merge-opt"><input type="radio" name="mergeName" value="${escapeAttr(n)}" ${ix===0?"checked":""}> <span>${escapeHTML(n)}</span></label>`).join("")}
+            <label class="merge-opt"><input type="radio" name="mergeName" value="__custom"> <span>Something else:</span> <input type="text" id="mergeCustom" placeholder="Type a name"></label>
+          </div>
+        </div>
+        <div class="hint" style="margin:-4px 0 14px;">The category comes from the product whose name you keep. Future stock arriving under any of the old names joins this product automatically.</div>
+        <button class="btn-primary block" id="mergeConfirm">Merge</button>
+      </div>
+    </div></div>`;
+  document.getElementById("mergeClose").addEventListener("click", ()=>{ root.innerHTML = ""; });
+  const custom = document.getElementById("mergeCustom");
+  custom.addEventListener("focus", ()=>{ root.querySelector('input[value="__custom"]').checked = true; });
+  document.getElementById("mergeConfirm").addEventListener("click", ()=>{
+    const pick = root.querySelector('input[name="mergeName"]:checked');
+    let name = pick && pick.value==="__custom" ? custom.value.trim() : (pick ? pick.value : "");
+    if(!name){ showToast("Enter a name", "close"); return; }
+    mergeProducts(keys, name);
+    stockSel().clear();
+    root.innerHTML = ""; saveState(); showToast("Merged into "+name); renderView();
+  });
+}
+
+// Renames every batch of the chosen products to one name/category and
+// remembers the old names. Fully undoable.
+function mergeProducts(keys, newName){
+  newName = String(newName||"").trim();
+  const newKey = productKey(newName);
+  const items = state.items.filter(i=>keys.includes(productKey(i.name)));
+  if(!items.length) return null;
+  const donor = items.find(i=>i.name===newName) || items.find(i=>productKey(i.name)===newKey) || items[items.length-1];
+  const cat = donor.category, sub = donor.subcategory || "";
+  if(!state.nameAliases || typeof state.nameAliases!=="object") state.nameAliases = {};
+  const log = { at: new Date().toISOString(), newName, count: keys.length, items: [], aliasesAdded: [], aliasesBefore: {}, matchAliasesBefore: {} };
+  items.forEach(i=>{ log.items.push({ id: i.id, name: i.name, category: i.category, subcategory: i.subcategory||"" }); i.name = newName; i.category = cat; i.subcategory = sub; });
+  keys.concat(items.map(i=>productKey(log.items.find(x=>x.id===i.id).name))).forEach(k=>{
+    if(k===newKey || log.aliasesAdded.includes(k)) return;
+    log.aliasesBefore[k] = state.nameAliases[k];
+    state.nameAliases[k] = newName; log.aliasesAdded.push(k);
+  });
+  // listing titles learned for any of the old products now point at the merged one
+  const ma = state.matchAliases || {};
+  Object.keys(ma).forEach(t=>{ if(keys.includes(ma[t].key)){ log.matchAliasesBefore[t] = Object.assign({}, ma[t]); ma[t] = Object.assign({}, ma[t], { key: newKey, name: newName }); } });
+  rememberCategory(cat, sub);
+  state.lastMerge = log;
+  return log;
+}
+function undoLastMerge(){
+  const lm = state.lastMerge;
+  if(!lm || lm.undone) return false;
+  lm.items.forEach(x=>{ const i = state.items.find(it=>it.id===x.id); if(i){ i.name = x.name; i.category = x.category; i.subcategory = x.subcategory; } });
+  lm.aliasesAdded.forEach(k=>{ if(lm.aliasesBefore[k]===undefined) delete state.nameAliases[k]; else state.nameAliases[k] = lm.aliasesBefore[k]; });
+  Object.keys(lm.matchAliasesBefore||{}).forEach(t=>{ if(state.matchAliases) state.matchAliases[t] = lm.matchAliasesBefore[t]; });
+  lm.undone = true;
+  return true;
 }
 
 function attachStockEvents(){
   document.querySelectorAll("[data-filter]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{ ui.stockFilter = btn.dataset.filter; renderView(); });
+    btn.addEventListener("click", ()=>{ ui.stockFilter = btn.dataset.filter; listLimit.stock = LIST_PAGE; stockSel().clear(); renderView(); });
   });
   document.getElementById("stockCategoryFilterSelect").addEventListener("change", e=>{
     ui.stockCategoryFilter = e.target.value; renderStockResults();
   });
   const search = document.getElementById("searchInput");
-  search.addEventListener("input", e=>{ ui.search = e.target.value; renderStockResults(); });
+  search.addEventListener("input", e=>{ ui.search = e.target.value; listLimit.stock = LIST_PAGE; renderStockResults(); });
   document.getElementById("marketSettingsBtn").addEventListener("click", openMarketSettingsModal);
   document.getElementById("exportStockCsvBtn").addEventListener("click", ()=>{
     const items = filteredStock();
     downloadCSV(`stock-${todayISO()}.csv`,
-      ["Name","Category","Retailer","Quantity Purchased","Quantity Remaining","Purchase Price","Market Price","Purchase Date","Order Number"],
-      items.map(i=>[i.name, i.category, i.retailer||"", i.quantityPurchased, qtyRemaining(i), i.purchasePricePerUnit, marketUnitPrice(i)||"", i.purchaseDate||"", i.orderNumber||""])
+      ["Name","Category","Subcategory","Retailer","Quantity Purchased","Quantity Remaining","Purchase Price","Market Price","Purchase Date","Order Number"],
+      items.map(i=>[i.name, i.category, i.subcategory||"", i.retailer||"", i.quantityPurchased, qtyRemaining(i), i.purchasePricePerUnit, marketUnitPrice(i)||"", i.purchaseDate||"", i.orderNumber||""])
     );
   });
-  document.querySelectorAll("tr[data-id]").forEach(row=>{
-    row.addEventListener("click", ()=>{ ui.detailItemId = row.dataset.id; render(); });
-  });
+  bindStockRows();
 }
 
 /* ============================================================
@@ -3014,7 +3295,7 @@ function attachImportResultEvents(){
     // Every import lands as its own Stock purchase, costed at the full
     // landed price per unit (item + duty + VAT + shipping + reshipper fees).
     const item = {
-      id: uid(), name: d.name, category: d.category||"Other", quantityPurchased: qtyNow,
+      id: uid(), name: canonicalName(d.name), category: d.category||"Other", subcategory: d.subcategory||"", quantityPurchased: qtyNow,
       purchasePricePerUnit: importLandedPerUnit(d), retailer: d.store || "Import",
       purchaseDate: d.orderDate || todayISO(),
       notes: `Import${d.usesReshipper ? " via "+(d.reshipperName||"reshipper") : ""}${d.orderReference ? " · "+d.orderReference : ""} — cost includes duty, VAT, shipping and reshipper fees.`,
@@ -3053,8 +3334,7 @@ function openImportModal(importId, duplicateFromId){
   const src = existing || (duplicateFromId ? state.importItems.find(d=>d.id===duplicateFromId) : null);
   const f = {
     name: src ? src.name : "",
-    category: src && CATEGORIES.includes(src.category) ? src.category : (src ? "Other" : CATEGORIES[0]),
-    customCategory: src && !CATEGORIES.includes(src.category) ? (src.category||"") : "",
+    ...categoryFormInit(src ? src.category : "", src ? src.subcategory : ""), catTouched: !!src,
     store: src ? (src.store||"") : "", country: src ? (src.country||"") : "",
     orderReference: existing ? (existing.orderReference||"") : "",
     orderDate: existing ? (existing.orderDate||todayISO()) : todayISO(),
@@ -3075,7 +3355,7 @@ function openImportModal(importId, duplicateFromId){
 function importFormAsRecord(f){
   const rec = {
     name: f.name.trim(),
-    category: f.category==="Other" && f.customCategory.trim() ? f.customCategory.trim() : f.category,
+    category: resolveCategory(f), subcategory: String(f.subcategory||"").trim(),
     store: f.store.trim(), country: f.country.trim(), orderReference: f.orderReference.trim(),
     orderDate: f.orderDate || todayISO(), expectedArrival: f.expectedArrival || null,
     trackingNumber: f.trackingNumber.trim(),
@@ -3117,9 +3397,7 @@ function renderImportModal(){
           <div class="form-grid">
             <div class="field" style="grid-column:1/-1;"><label>Product name</label>
               <input type="text" id="im-name" value="${escapeAttr(f.name)}" placeholder="e.g. Japanese Booster Box"></div>
-            <div class="field"><label>Category</label>
-              <select id="im-category">${CATEGORIES.map(c=>`<option value="${c}" ${f.category===c?"selected":""}>${c}</option>`).join("")}</select></div>
-            ${f.category==="Other" ? `<div class="field"><label>Custom category</label><input type="text" id="im-customCategory" value="${escapeAttr(f.customCategory)}"></div>` : `<div></div>`}
+            ${categoryFieldsHTML("im", f)}<div></div>
             <div class="field"><label>Store / seller</label><input type="text" id="im-store" value="${escapeAttr(f.store)}" placeholder="e.g. Amazon JP, Mercari"></div>
             <div class="field"><label>Country (optional)</label><input type="text" id="im-country" value="${escapeAttr(f.country)}" placeholder="e.g. Japan"></div>
             <div class="field"><label>Order reference (optional)</label><input type="text" id="im-orderReference" value="${escapeAttr(f.orderReference)}"></div>
@@ -3164,7 +3442,9 @@ function renderImportModal(){
     el.addEventListener(rerender?"change":"input", e=>{ f[key] = e.target.value; rerender ? renderImportModal() : refreshSummary(); });
   };
   byId("closeImportModal").addEventListener("click", ()=>{ root.innerHTML = ""; importFormState = null; importModalId = null; });
-  bind("im-name","name"); bind("im-category","category",true); bind("im-customCategory","customCategory");
+  bind("im-name","name"); bindCategoryFields("im", f);
+  const imAuto = debounce(()=>autoPickCategory("im", f, f.name), 250);
+  if(byId("im-name")) byId("im-name").addEventListener("input", imAuto);
   bind("im-store","store"); bind("im-country","country"); bind("im-orderReference","orderReference");
   bind("im-trackingNumber","trackingNumber"); bind("im-orderDate","orderDate"); bind("im-expectedArrival","expectedArrival");
   bind("im-quantity","quantity"); bind("im-costPerUnit","costPerUnit"); bind("im-resalePerUnit","resalePerUnit");
@@ -3180,6 +3460,7 @@ function saveImportItem(){
   if(!f.name.trim()){ showToast("Enter a product name", "close"); return; }
   if(f.usesReshipper && !f.reshipperName.trim()){ showToast("Enter the reshipper's name", "close"); return; }
   const rec = importFormAsRecord(f);
+  const cc = commitCategory(f); rec.category = cc.category; rec.subcategory = cc.subcategory;
   if(importModalId==="new"){
     state.importItems.unshift({
       id: uid(), ...rec, status: rec.usesReshipper ? "ordered" : "ordered",
@@ -4339,9 +4620,10 @@ function soldHTML(){
     <div class="segmented" style="margin-bottom:14px;">
       <button class="${soldUI.subTab==='items'?'active':''}" data-sold-subtab="items">Sold Items</button>
       <button class="${soldUI.subTab==='detected'?'active':''}" data-sold-subtab="detected">Detected Sales${state.pendingSales.length ? ` (${state.pendingSales.length})` : ""}</button>
-      <button class="${soldUI.subTab==='ebay'?'active':''}" data-sold-subtab="ebay">eBay Sync</button>
+      <button class="${soldUI.subTab==='history'?'active':''}" data-sold-subtab="history">Match History</button>
+      <button class="${soldUI.subTab==='ebay'?'active':''}" data-sold-subtab="ebay">eBay CSV Import</button>
     </div>
-    ${soldUI.subTab==='items' ? soldItemsContentHTML() : soldUI.subTab==='ebay' ? ebaySyncContentHTML() : detectedSalesContentHTML()}
+    ${soldUI.subTab==='items' ? soldItemsContentHTML() : soldUI.subTab==='ebay' ? ebaySyncContentHTML() : soldUI.subTab==='history' ? matchHistoryContentHTML() : detectedSalesContentHTML()}
   `;
 }
 
@@ -4364,39 +4646,95 @@ function soldItemsContentHTML(){
   `;
 }
 
+function confPill(score){
+  const pc = Math.round((score||0)*100);
+  const col = pc>=78 ? "var(--green)" : pc>=55 ? "var(--gold)" : "var(--text-mute)";
+  const bg = pc>=78 ? "var(--green-bg)" : pc>=55 ? "var(--gold-bg)" : "var(--card-2)";
+  return `<span class="conf-pill" style="color:${col};background:${bg};">${pc}%</span>`;
+}
 function detectedSalesContentHTML(){
+  const list = state.pendingSales.slice().sort((a,b)=>new Date(b.saleDate)-new Date(a.saleDate));
+  if(list.length===0) return `
+    <div class="empty-state">
+      ${ICONS.check}
+      <div class="t">Nothing waiting for review</div>
+      <div class="d">eBay sale emails are matched to your stock automatically. Anything the matcher isn't sure about lands here with its best guesses.</div>
+    </div>
+    ${matchStatsLine()}<div style="height:20px;"></div>`;
   return `
-    ${state.pendingSales.length===0 ? `
-      <div class="empty-state">
-        ${ICONS.empty}
-        <div class="t">No sale emails detected yet</div>
-        <div class="d">eBay "item sold" notifications, payout emails, and similar get picked up here automatically via Email Sync.</div>
-      </div>
-    ` : `
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        ${state.pendingSales.slice().sort((a,b)=>new Date(b.saleDate)-new Date(a.saleDate)).map(p=>`
-          <div class="card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+    <div class="hint" style="margin:0 0 12px;">These sales couldn't be matched automatically with confidence. Confirm the suggestion, or choose the right item — Restock remembers your choice for next time.</div>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      ${list.map(p=>{
+        const m = p.match;
+        if(m && m.candidates) m.candidates.forEach(c=>{ c.available = liveAvailable(c.itemIds); });
+        const top = m && m.candidates && m.candidates[0];
+        const qty = p.quantitySold || 1;
+        const canConfirm = top && top.available >= qty;
+        return `
+        <div class="card review-card">
+          <div class="review-head">
             <div style="min-width:0;flex:1;">
-              <div style="font-weight:700;font-size:13.5px;">${escapeHTML(p.platform||"Unknown")} <span class="mono dim" style="font-weight:500;">${p.netAmount!=null ? fmtMoney(p.netAmount) : "—"}</span></div>
-              <div class="hint" style="margin:2px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${formatDate(p.saleDate)} · Qty ${p.quantitySold || "—"}${p.productNameHint ? ` · ${escapeHTML(p.productNameHint)}` : ""}${p.sku ? ` · SKU ${escapeHTML(p.sku)}` : ""}</div>
-              ${p.reason ? `<div class="hint" style="margin:2px 0 0;color:var(--gold);">${escapeHTML(p.reason)}</div>` : ""}
-              ${pendingLooksRecorded(p) ? `<div class="hint" style="margin:2px 0 0;color:var(--red);">Looks like this may already be recorded — check before matching</div>` : ""}
+              <div class="review-title" title="${escapeAttr(p.productNameHint||"")}">${escapeHTML(p.productNameHint || "Sale with no title")}${p.titleTruncated ? `<span class="dim">…</span>` : ""}</div>
+              <div class="hint" style="margin:3px 0 0;">${escapeHTML(p.platform||"Unknown")} · ${formatDate(p.saleDate)} · Qty ${qty} · <span class="mono">${p.netAmount!=null ? fmtMoney(p.netAmount) : "—"}</span>${p.ebayOrderId||p.saleOrderNumber ? ` · Order ${escapeHTML(p.ebayOrderId||p.saleOrderNumber)}` : ""}${p.buyer ? ` · ${escapeHTML(p.buyer)}` : ""}</div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0;">
-              <button class="btn-small" data-match-sale="${p.id}">Match to Item</button>
-              <button class="icon-btn" data-remove-sale="${p.id}" title="Delete this detected sale — use this for duplicates or anything detected by mistake">${ICONS.trash}</button>
-            </div>
+            <button class="icon-btn" data-remove-sale="${p.id}" title="Dismiss — for duplicates or anything detected by mistake">${ICONS.trash}</button>
           </div>
-        `).join("")}
-      </div>
-      <div class="hint" style="margin-top:10px;">
-        Restock can tell a sale happened and roughly for how much, but can't tell which of your items
-        it was — click "Match to Item" to pick the right one and finish recording the sale. When a
-        likely item name was found in the email, it's suggested first.
-      </div>
-    `}
+          ${m && m.reasons && m.reasons.length ? `<div class="review-why">${m.reasons.map(r=>escapeHTML(r)).join(" · ")}</div>` : (p.reason ? `<div class="review-why">${escapeHTML(p.reason)}</div>` : "")}
+          ${m && m.candidates && m.candidates.length ? `
+            <div class="sugg-list">
+              ${m.candidates.slice(0,3).map((c,ix)=>`
+                <div class="sugg-row">
+                  ${confPill(c.score)}
+                  <div style="min-width:0;flex:1;">
+                    <div style="font-weight:600;font-size:13px;">${escapeHTML(c.name)} <span class="dim mono" style="font-weight:500;font-size:11.5px;">· ${c.available} in stock</span></div>
+                    <div class="hint" style="margin:1px 0 0;font-size:11.5px;">${escapeHTML((c.reasons||[]).slice(0,3).join(" · "))}</div>
+                  </div>
+                  <button class="${ix===0?'btn-primary':'btn-small'} btn-confirm" data-confirm-match="${p.id}" data-key="${escapeAttr(c.key)}" ${c.available>=qty?"":"disabled title=\"Not enough stock\""}>${ix===0?ICONS.check+" Confirm":"Use this"}</button>
+                </div>`).join("")}
+            </div>` : `<div class="hint" style="margin:8px 0 0;">No similar items in stock.</div>`}
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button class="btn-small" data-match-sale="${p.id}">Choose another item…</button>
+            ${!canConfirm && top ? `<span class="hint" style="margin:6px 0 0;">Not enough stock on the best match — add the stock or pick another item.</span>` : ""}
+          </div>
+        </div>`;
+      }).join("")}
+    </div>
+    ${matchStatsLine()}
     <div style="height:20px;"></div>
   `;
+}
+function matchStatsLine(){
+  const H = matchHistory().filter(e=>!e.undone);
+  const auto = H.filter(e=>e.source==="auto").length, man = H.filter(e=>e.source==="manual").length;
+  const learned = Object.keys(state.matchAliases||{}).length;
+  if(!auto && !man && !learned) return "";
+  return `<div class="hint" style="margin-top:14px;">${auto} sale${auto===1?"":"s"} matched automatically · ${man} by hand · ${learned} listing title${learned===1?"":"s"} learned</div>`;
+}
+function matchHistoryContentHTML(){
+  const H = matchHistory();
+  const label = { auto:"Auto", manual:"Manual", csv:"CSV import", cancel:"Cancelled", refund:"Refund" };
+  if(!H.length) return `<div class="empty-state">${ICONS.empty}<div class="t">No matches yet</div><div class="d">Every automatic and manual sale match is logged here, with an Undo.</div></div>`;
+  return `
+    <div class="card table-wrap">
+      <table class="data-table">
+        <thead><tr><th>When</th><th>Type</th><th>Listing title</th><th>Recorded as</th><th>Qty</th><th>Amount</th><th>Confidence</th><th></th></tr></thead>
+        <tbody>
+          ${H.slice(0,300).map(e=>`
+            <tr style="cursor:default;${e.undone||e.reversed?'opacity:.55;':''}">
+              <td class="mono dim" style="white-space:nowrap;">${new Date(e.at).toLocaleDateString("en-GB",{day:"numeric",month:"short"})} ${new Date(e.at).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"})}</td>
+              <td><span class="status-chip ${e.source==="auto"?"chip-delivered":e.source==="cancel"||e.source==="refund"?"chip-action-required":"chip-confirmed"}">${label[e.source]||e.source}</span></td>
+              <td class="dim" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeAttr((e.reasons||[]).join("\n"))}">${escapeHTML(e.title||"—")}</td>
+              <td style="font-weight:600;">${escapeHTML(e.itemName||"—")}${e.allocations && e.allocations.length>1 ? ` <span class="dim" style="font-weight:500;">(${e.allocations.length} batches)</span>` : ""}</td>
+              <td class="mono">${e.qty||"—"}</td>
+              <td class="mono">${e.total!=null ? fmtMoney(e.total) : "—"}</td>
+              <td>${e.score!=null ? confPill(e.score) : ""}</td>
+              <td style="text-align:right;white-space:nowrap;">${e.undone ? `<span class="hint" style="margin:0;">Undone</span>` : e.reversed ? `<span class="hint" style="margin:0;">${escapeHTML(e.reversed)}</span>` : (e.allocations||[]).length ? `<button class="btn-small" data-undo-match="${e.id}" title="Remove this sale and return the stock">Undo</button>` : ""}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+    <div class="hint" style="margin-top:10px;">Undo removes the recorded sale and puts the stock back. Email sales go back into Detected Sales so you can pick the right item.</div>
+    <div style="height:20px;"></div>`;
 }
 
 function filteredSales(){
@@ -4409,7 +4747,9 @@ function filteredSales(){
 }
 
 function soldResultsHTML(){
-  const filtered = filteredSales();
+  const filteredAll = filteredSales();
+  const filtered = filteredAll;
+  const shown = filteredAll.slice(0, listLimit.sold);
   const totalNetAll = filtered.reduce((s,p)=>s+saleNet(p.sale),0);
 
   if(filtered.length===0){
@@ -4429,7 +4769,7 @@ function soldResultsHTML(){
       <table class="data-table">
         <thead><tr><th>Date</th><th>Item</th><th>Platform</th><th>Qty</th><th>Gross</th><th>Fees</th><th>Net</th><th style="text-align:right;">Profit</th><th></th></tr></thead>
         <tbody>
-          ${filtered.map(({item,sale})=>{
+          ${shown.map(({item,sale})=>{
             const net = saleNet(sale);
             const itemProfit = net - sale.quantitySold*item.purchasePricePerUnit;
             return `<tr data-open="${item.id}">
@@ -4447,6 +4787,7 @@ function soldResultsHTML(){
         </tbody>
       </table>
     </div>
+    ${showMoreHTML("sold", shown.length, filteredAll.length)}
   `;
 }
 
@@ -4458,6 +4799,8 @@ function renderSoldResults(){
 }
 
 function bindSoldResultEvents(){
+  const more = document.querySelector('[data-show-more="sold"]');
+  if(more) more.addEventListener("click", ()=>{ listLimit.sold += LIST_PAGE*2; renderSoldResults(); });
   document.querySelectorAll("tr[data-open]").forEach(row=>{
     row.addEventListener("click", (e)=>{
       if(e.target.closest("button")) return;
@@ -4656,10 +4999,10 @@ function attachSoldEvents(){
   } else if(soldUI.subTab==='items'){
     document.getElementById("markSoldBtn").addEventListener("click", openPickItemToSellModal);
     document.getElementById("platformFilterSelect").addEventListener("change", e=>{
-      soldUI.platformFilter = e.target.value; renderSoldResults();
+      soldUI.platformFilter = e.target.value; listLimit.sold = LIST_PAGE; renderSoldResults();
     });
     const search = document.getElementById("soldSearchInput");
-    search.addEventListener("input", e=>{ soldUI.search = e.target.value; renderSoldResults(); });
+    search.addEventListener("input", e=>{ soldUI.search = e.target.value; listLimit.sold = LIST_PAGE; renderSoldResults(); });
     document.getElementById("exportSoldCsvBtn").addEventListener("click", ()=>{
       const sales = filteredSales();
       downloadCSV(`sold-${todayISO()}.csv`,
@@ -4668,9 +5011,22 @@ function attachSoldEvents(){
       );
     });
     bindSoldResultEvents();
+  } else if(soldUI.subTab==='history'){
+    document.querySelectorAll("[data-undo-match]").forEach(btn=>{
+      btn.addEventListener("click", ()=>{
+        if(undoMatch(btn.dataset.undoMatch)){ saveState(); showToast("Sale undone — stock returned"); render(); }
+        else showToast("That can't be undone", "close");
+      });
+    });
   } else {
     document.querySelectorAll("[data-match-sale]").forEach(btn=>{
       btn.addEventListener("click", ()=> openMatchSaleModal(btn.dataset.matchSale));
+    });
+    document.querySelectorAll("[data-confirm-match]").forEach(btn=>{
+      btn.addEventListener("click", ()=>{
+        if(confirmSuggestedMatch(btn.dataset.confirmMatch, btn.dataset.key)){ saveState(); showToast("Sale recorded"); render(); }
+        else showToast("Couldn't record — not enough stock or already recorded", "close");
+      });
     });
     document.querySelectorAll("[data-remove-sale]").forEach(btn=>{
       btn.addEventListener("click", ()=>{
@@ -6056,6 +6412,350 @@ function bindProfilesResultEvents(){
   });
 }
 
+
+/* ============================================================
+   TAX & FINANCE
+   All arithmetic is in tax.js (RestockTax) — deterministic and tested.
+   This section only gathers the data and shows the results.
+   ============================================================ */
+let taxUI = { year: null, period: "year", quarter: 0, month: null, showRates: false, showTrail: false };
+
+function taxSettings(){
+  if(!state.taxSettings || typeof state.taxSettings!=="object") state.taxSettings = {};
+  const t = state.taxSettings;
+  if(t.basis!=="cash" && t.basis!=="traditional") t.basis = "cash";
+  if(!t.incomeByYear || typeof t.incomeByYear!=="object") t.incomeByYear = {};
+  if(!Array.isArray(t.excludedTags)) t.excludedTags = [];
+  if(!Array.isArray(t.postageTags)) t.postageTags = ["Shipping"];
+  if(!t.overrides || typeof t.overrides!=="object") t.overrides = {};
+  return t;
+}
+// Where the user pays income tax. Unset until they choose (then England is assumed).
+const TAX_REGION_ORDER = ["england","wales","ni","scotland"];
+function taxRegion(){ const r = taxSettings().region; return window.RestockTax && RestockTax.REGIONS[r] ? r : "england"; }
+function taxRegionChosen(){ return !!(window.RestockTax && RestockTax.REGIONS[taxSettings().region]); }
+function taxIncomeFor(key){ const t = taxSettings(); return t.incomeByYear[key] || { employment: 0, other: 0 }; }
+
+// Money paid for orders/imports that haven't arrived (shared with the dashboard).
+function tiedUpInOrders(){
+  const orders = state.pendingOrders.filter(p => p.status!=="delivered" && p.status!=="cancelled" && p.retailer!=="Pokemon Center");
+  const imports = importsOutstandingValue();
+  const importCount = (state.importItems||[]).filter(d=>!d.delivered && importRemainingQty(d)>0).length;
+  return { value: orders.reduce((s,p)=>s+(p.price||0),0) + imports, orders: orders.length, imports, importCount };
+}
+
+// Plain data for the engine. "countsAsBought" = money has actually left
+// (not cancelled, and not a preorder that hasn't been charged yet).
+var _financeCache = null;   // cleared on every save and render
+function financeData(){
+  if(_financeCache) return _financeCache;
+  return _financeCache = {
+    items: state.items.map(i=>({
+      name: i.name, unitCost: Number(i.purchasePricePerUnit)||0, qtyPurchased: Number(i.quantityPurchased)||0,
+      purchaseDate: i.purchaseDate, countsAsBought: !i.isCancelled && !preorderSpendPending(i),
+      inStockQty: i.isPreorder ? 0 : Math.max(0, qtyRemaining(i)),
+      sales: (i.sales||[]).map(s=>({ date: s.saleDate, qty: Number(s.quantitySold)||0, price: Number(s.salePricePerUnit)||0, fees: Number(s.fees)||0, refunded: Number(s.refunded)||0 }))
+    })),
+    imports: (state.importItems||[]).filter(d=>!d.delivered).map(d=>({ name: d.name, outstandingQty: importRemainingQty(d), landedPerUnit: importLandedPerUnit(d), orderDate: d.orderDate||d.dateAdded })),
+    expenses: (state.expenses||[]).map(e=>({ date: e.date, amount: Number(e.amount)||0, tag: e.tag==="Other" && e.customTag ? e.customTag : (e.tag||"Other") }))
+  };
+}
+function financeFor(start, end){
+  const t = taxSettings();
+  return RestockTax.finance(financeData(), start, end, { postageTags: t.postageTags, excludedTags: t.excludedTags });
+}
+function taxYearsWithData(){
+  const keys = new Set([RestockTax.taxYearOf(todayISO())]);
+  state.items.forEach(i=>{ if(i.purchaseDate) keys.add(RestockTax.taxYearOf(i.purchaseDate)); (i.sales||[]).forEach(s=>s.saleDate && keys.add(RestockTax.taxYearOf(s.saleDate))); });
+  (state.expenses||[]).forEach(e=>e.date && keys.add(RestockTax.taxYearOf(e.date)));
+  return Array.from(keys).filter(Boolean).sort().reverse();
+}
+// Full tax position for one tax year (to date if it's the current one).
+function taxPosition(key){
+  const t = taxSettings();
+  const cfg = RestockTax.yearConfig(key, t.overrides, taxRegion());
+  const rg = RestockTax.taxYearRange(key);
+  const end = todayISO() < rg.end ? todayISO() : rg.end;
+  const fin = financeFor(rg.start, end);
+  const tp = RestockTax.taxableProfit(fin, t.basis, cfg);
+  const other = RestockTax.taxableProfit(fin, t.basis==="cash" ? "traditional" : "cash", cfg);
+  const inc = taxIncomeFor(key);
+  const est = RestockTax.estimate(cfg, { tradingProfit: tp.profit, employmentIncome: inc.employment, otherIncome: inc.other });
+  const estOther = RestockTax.estimate(cfg, { tradingProfit: other.profit, employmentIncome: inc.employment, otherIncome: inc.other });
+  const partial = end < rg.end;
+  return { key, cfg, range: rg, end, partial, fin, tp, other, est, estOther, inc };
+}
+function allSalesForVat(){
+  const out = [];
+  state.items.forEach(i=>(i.sales||[]).forEach(s=>out.push({ date: s.saleDate, amount: saleRevenue(s) })));
+  return out;
+}
+
+function taxPeriodRange(key){
+  const rg = RestockTax.taxYearRange(key);
+  if(taxUI.period==="quarter"){ const q = RestockTax.taxYearQuarters(key)[taxUI.quarter||0]; return { start: q.start, end: q.end, label: q.label }; }
+  if(taxUI.period==="month"){
+    const y = parseInt(key.slice(0,4),10), m = taxUI.month==null ? 0 : taxUI.month; // 0 = Apr
+    const sm = (3+m)%12, sy = y + Math.floor((3+m)/12);
+    const em = (sm+1)%12, ey = sy + (sm===11?1:0);
+    const pad = n=>String(n+1).padStart(2,"0");
+    return { start: `${sy}-${pad(sm)}-06`, end: `${ey}-${pad(em)}-05`, label: new Date(sy, sm, 6).toLocaleDateString("en-GB",{month:"long",year:"numeric"})+" (tax month)" };
+  }
+  return { start: rg.start, end: rg.end, label: "Tax year "+key.replace("-","/") };
+}
+
+function taxHTML(){
+  if(!window.RestockTax) return `<div class="empty-state"><div class="t">Tax engine didn't load</div><div class="d">tax.js is missing from this install.</div></div>`;
+  const t = taxSettings();
+  const years = taxYearsWithData();
+  if(!taxUI.year || !years.includes(taxUI.year)) taxUI.year = RestockTax.taxYearOf(todayISO());
+  const pos = taxPosition(taxUI.year);
+  const { cfg, est, tp, fin } = pos;
+  const pr = taxPeriodRange(taxUI.year);
+  const pf = financeFor(pr.start, pr.end);
+  const vat = RestockTax.vatCheck(allSalesForVat(), todayISO(), RestockTax.yearConfig(RestockTax.taxYearOf(todayISO()), t.overrides, taxRegion()).vatThreshold);
+  const tied = tiedUpInOrders();
+  const committed = fin.inventoryValue + tied.value;
+  const gbp = (state.displayCurrency||"GBP")==="GBP";
+  const pct = n => (n*100).toFixed(n*100 % 1 ? 1 : 0)+"%";
+  const basisName = t.basis==="cash" ? "cash basis" : "traditional (accruals) basis";
+  const months = Array.from({length:12}, (_,m)=>m);
+  const monthRows = months.map(m=>{
+    const y = parseInt(taxUI.year.slice(0,4),10), sm=(3+m)%12, sy=y+Math.floor((3+m)/12), em=(sm+1)%12, ey=sy+(sm===11?1:0);
+    const pad=n=>String(n+1).padStart(2,"0");
+    const s=`${sy}-${pad(sm)}-06`, e=`${ey}-${pad(em)}-05`;
+    if(s > todayISO()) return null;
+    const f = financeFor(s, e);
+    return { label: new Date(sy, sm, 6).toLocaleDateString("en-GB",{month:"short",year:"2-digit"}), f, m };
+  }).filter(Boolean);
+  const vatCol = { ok: "var(--green)", warn: "var(--gold)", danger: "var(--red)", over: "var(--red)" }[vat.level];
+  const vatMsg = { ok: "Comfortably under the VAT registration threshold.",
+    warn: "Over 75% of the VAT threshold — keep an eye on it.",
+    danger: "Over 90% of the VAT threshold. If you go over, you must register within 30 days of the end of that month.",
+    over: "Your rolling 12-month turnover is over the VAT threshold. You must register for VAT — speak to an accountant." }[vat.level];
+
+  return `
+    ${!gbp ? `<div class="banner-warn">${ICONS.warning} Your display currency is ${escapeHTML(state.displayCurrency)}. UK tax is worked out in pounds, so these figures are only right if your amounts are in GBP.</div>` : ""}
+    <div class="tax-toolbar">
+      <div class="segmented">
+        ${years.map(k=>`<button class="${taxUI.year===k?'active':''}" data-tax-year="${k}">${k.replace("-","/")}</button>`).join("")}
+      </div>
+      <div style="flex:1;"></div>
+      <button class="btn-small" id="taxExportBtn">${ICONS.download} Export tax year</button>
+      <button class="btn-small" id="taxTrailBtn">${ICONS.download} Export transactions</button>
+    </div>
+
+    ${!taxRegionChosen() ? `<div class="card region-pick">
+      <div><div style="font-weight:650;font-size:14.5px;">Where do you pay income tax?</div>
+      <div class="hint" style="margin:3px 0 0;">Scotland has its own income tax bands. England, Wales and Northern Ireland share the UK bands. Until you choose, England is assumed.</div></div>
+      <div class="segmented">${TAX_REGION_ORDER.map(r=>`<button data-tax-region="${r}">${RestockTax.REGIONS[r].label}</button>`).join("")}</div>
+    </div>` : ""}
+    <div class="tax-hero card">
+      <div class="tax-hero-main">
+        <div class="eyebrow">Recommended to put aside for tax · ${escapeHTML(cfg.label)}${pos.partial?" so far":""} · ${escapeHTML(cfg.regionLabel)} rates</div>
+        <div class="tax-big">${fmtMoney(est.total)}</div>
+        <div class="hint" style="margin:6px 0 0;">Estimate, not your actual bill. Worked out on the <strong>${basisName}</strong> from a trading profit of <span class="mono">${fmtMoney(tp.profit)}</span>${tp.useAllowance ? " (using the £"+cfg.tradingAllowance.toLocaleString()+" trading allowance, which beats your actual costs)" : ""}${pos.inc.employment||pos.inc.other ? `, on top of <span class="mono">${fmtMoney(pos.inc.employment+pos.inc.other)}</span> other income` : ""}.</div>
+        ${tp.useAllowance && tp.incomeBelowAllowance && tp.income>0 ? `<div class="hint" style="margin:6px 0 0;color:var(--green);">Sales so far (${fmtMoney(tp.income)}) are within the £${cfg.tradingAllowance.toLocaleString()} trading allowance, so no tax is due on them unless your costs are higher.</div>` : ""}
+        ${tp.loss ? `<div class="hint" style="margin:6px 0 0;color:var(--gold);">Trading loss of ${fmtMoney(tp.loss)} on this basis so far — nothing to put aside yet.</div>` : ""}
+        ${est.paymentsOnAccount ? `<div class="hint" style="margin:8px 0 0;">Because this is over £1,000, HMRC will usually also ask for two <strong>payments on account</strong> of about <span class="mono">${fmtMoney(est.paymentsOnAccount)}</span> each towards next year (unless most of your tax is taken through PAYE). In a first year that can mean about <span class="mono">${fmtMoney(est.total+est.paymentsOnAccount)}</span> due on 31 January.</div>` : ""}
+      </div>
+      <div class="tax-break">
+        <div class="tb-row"><span>Income tax on trading profit</span><span class="mono">${fmtMoney(est.incomeTax)}</span></div>
+        ${est.bandsOnProfit.map(b=>`<div class="tb-row sub"><span>${b.name} rate ${pct(b.rate)} on ${fmtMoney(b.amount)}</span><span class="mono">${fmtMoney(b.tax)}</span></div>`).join("")}
+        ${est.personalAllowanceLostToTaper ? `<div class="tb-row sub"><span>Personal Allowance reduced by ${fmtMoney(est.personalAllowanceLostToTaper)} (income over £100k)</span><span></span></div>` : ""}
+        <div class="tb-row"><span>Class 4 National Insurance</span><span class="mono">${fmtMoney(est.class4.total)}</span></div>
+        <div class="tb-row sub"><span>6% band / 2% band</span><span class="mono">${fmtMoney(est.class4.main)} / ${fmtMoney(est.class4.additional)}</span></div>
+        <div class="tb-row total"><span>Total</span><span class="mono">${fmtMoney(est.total)}</span></div>
+        <div class="tb-row sub"><span>Effective rate on profit · next £ taxed at</span><span class="mono">${pct(est.effectiveRate)} · ${pct(est.marginalRate)}</span></div>
+        <div class="tb-row sub"><span>On the ${t.basis==="cash"?"traditional":"cash"} basis it would be</span><span class="mono">${fmtMoney(pos.estOther.total)}</span></div>
+      </div>
+    </div>
+
+    <div class="section-title"><span>${escapeHTML(pr.label)}</span>
+      <div class="segmented">
+        <button class="${taxUI.period==='year'?'active':''}" data-tax-period="year">Year</button>
+        <button class="${taxUI.period==='quarter'?'active':''}" data-tax-period="quarter">Quarter</button>
+        <button class="${taxUI.period==='month'?'active':''}" data-tax-period="month">Month</button>
+      </div>
+    </div>
+    ${taxUI.period==='quarter' ? `<div class="chip-row">${RestockTax.taxYearQuarters(taxUI.year).map((q,ix)=>`<button class="pill-btn ${taxUI.quarter===ix?'active':''}" data-tax-q="${ix}">Q${ix+1}</button>`).join("")}</div>` : ""}
+    ${taxUI.period==='month' ? `<div class="chip-row">${monthRows.map(r=>`<button class="pill-btn ${taxUI.month===r.m?'active':''}" data-tax-m="${r.m}">${r.label}</button>`).join("")}</div>` : ""}
+    <div class="card kpi-strip kpi-4">
+      ${statCard("cash","Sales revenue", fmtMoney(pf.revenue), "var(--green)","var(--green-bg)", `${pf.salesCount} sales, ${pf.unitsSold} units. Net of ${fmtMoney(pf.refunds)} refunds.`)}
+      ${statCard("box","Cost of goods sold", fmtMoney(pf.cogs), "var(--blue)","var(--blue-bg)", "What you paid for the units that sold in this period. Unsold stock isn't included.")}
+      ${statCard("trend","Gross profit", fmtMoney(pf.grossProfit), pf.grossProfit>=0?"var(--green)":"var(--red)", pf.grossProfit>=0?"var(--green-bg)":"var(--red-bg)", "Revenue minus cost of goods sold")}
+      ${statCard("percent","Platform fees", fmtMoney(pf.fees), "var(--magenta)","var(--magenta-bg)")}
+      ${statCard("cart","Postage costs", fmtMoney(pf.postage), "var(--gold)","var(--gold-bg)", "Expenses tagged "+t.postageTags.join(", "))}
+      ${statCard("tag","Other expenses", fmtMoney(pf.otherExpenses), "var(--cyan)","var(--cyan-bg)", pf.nonAllowableExpenses ? fmtMoney(pf.nonAllowableExpenses)+" left out as not allowable" : "")}
+      ${statCard("sparkle","Net profit", fmtMoney(pf.netProfit), pf.netProfit>=0?"var(--green)":"var(--red)", pf.netProfit>=0?"var(--green-bg)":"var(--red-bg)", "Traditional basis: gross profit minus fees, postage and expenses. Margin "+pct(pf.margin))}
+      ${statCard("layers","Cash-basis profit", fmtMoney(pf.cashProfit), pf.cashProfit>=0?"var(--green)":"var(--red)", pf.cashProfit>=0?"var(--green-bg)":"var(--red-bg)", "Money in minus money out: stock bought in this period ("+fmtMoney(pf.purchases)+") replaces cost of goods sold")}
+    </div>
+
+    <div class="two-col" style="margin-top:16px;">
+      <div class="card panel">
+        <div class="panel-title">Money in the business</div>
+        <div class="kv-row"><span class="k">Stock on hand (at cost)</span><span class="v">${fmtMoney(fin.inventoryValue)} <span class="dim">· ${fin.inventoryUnits} units</span></span></div>
+        <div class="kv-row"><span class="k">Paid for, not arrived yet</span><span class="v">${fmtMoney(tied.value)}</span></div>
+        <div class="kv-row"><span class="k">Total committed to stock</span><span class="v">${fmtMoney(committed)}</span></div>
+        <div class="kv-row"><span class="k">Business cash (you enter this)</span><span class="v"><input type="number" step="0.01" id="taxCash" class="inline-num" placeholder="—" value="${t.cashBalance!=null?t.cashBalance:""}"></span></div>
+        ${t.cashBalance!=null && t.cashBalance!=="" ? `<div class="kv-row"><span class="k">Cash free after tax reserve</span><span class="v ${Number(t.cashBalance)-est.total>=0?'pos':'neg'}">${fmtMoney(Number(t.cashBalance)-est.total)}</span></div>` : ""}
+      </div>
+      <div class="card panel">
+        <div class="panel-title">VAT threshold (rolling 12 months)</div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;"><span class="mono" style="font-size:20px;font-weight:700;">${fmtMoney(vat.turnover)}</span><span class="dim mono">of ${fmtMoney(vat.threshold)}</span></div>
+        <div class="meter"><div style="width:${Math.min(100, vat.percent*100).toFixed(1)}%;background:${vatCol};"></div></div>
+        <div class="hint" style="margin:8px 0 0;color:${vat.level==="ok"?"var(--text-mute)":vatCol};">${vatMsg}</div>
+        <div class="hint" style="margin:4px 0 0;">${formatDate(vat.start)} – ${formatDate(vat.end)} · ${fmtMoney(vat.headroom>0?vat.headroom:0)} headroom · last 30 days ${fmtMoney(vat.last30)}. You're not VAT registered; this counts your sale prices (eBay's "Sold" figure, which excludes postage the buyer paid).</div>
+      </div>
+    </div>
+
+    <div class="section-title"><span>Month by month · ${escapeHTML(cfg.label)}</span></div>
+    <div class="card table-wrap">
+      <table class="data-table">
+        <thead><tr><th title="UK tax months run from the 6th to the 5th">Tax month (6th–5th)</th><th>Revenue</th><th>COGS</th><th>Fees</th><th>Postage</th><th>Expenses</th><th>Net profit</th><th>Stock bought</th><th style="text-align:right;">Cash profit</th></tr></thead>
+        <tbody>
+          ${monthRows.map(r=>`<tr data-tax-m="${r.m}" style="cursor:pointer;"><td>${r.label}</td><td class="mono">${fmtMoney(r.f.revenue)}</td><td class="mono dim">${fmtMoney(r.f.cogs)}</td><td class="mono dim">${fmtMoney(r.f.fees)}</td><td class="mono dim">${fmtMoney(r.f.postage)}</td><td class="mono dim">${fmtMoney(r.f.otherExpenses)}</td><td class="mono ${r.f.netProfit>=0?'pos':'neg'}">${fmtMoney(r.f.netProfit)}</td><td class="mono dim">${fmtMoney(r.f.purchases)}</td><td class="mono ${r.f.cashProfit>=0?'pos':'neg'}" style="text-align:right;">${fmtMoney(r.f.cashProfit)}</td></tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section-title"><span>Tax year history</span></div>
+    <div class="card table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Tax year</th><th>Revenue</th><th>Net profit</th><th>Cash profit</th><th>Taxable (${t.basis})</th><th>Income tax</th><th>Class 4</th><th style="text-align:right;">Estimated total</th></tr></thead>
+        <tbody>
+          ${years.map(k=>{ const p = k===pos.key ? pos : taxPosition(k); return `<tr data-tax-year="${k}" style="cursor:pointer;"><td>${p.cfg.label}${p.partial?' <span class="dim">(to date)</span>':''}${p.cfg.assumed?' <span class="status-chip chip-action-required">rates assumed</span>':''}</td><td class="mono">${fmtMoney(p.fin.revenue)}</td><td class="mono">${fmtMoney(p.fin.netProfit)}</td><td class="mono">${fmtMoney(p.fin.cashProfit)}</td><td class="mono">${fmtMoney(p.tp.profit)}</td><td class="mono">${fmtMoney(p.est.incomeTax)}</td><td class="mono">${fmtMoney(p.est.class4.total)}</td><td class="mono" style="text-align:right;font-weight:700;">${fmtMoney(p.est.total)}</td></tr>`; }).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section-title"><span>Your tax settings</span></div>
+    <div class="card panel">
+      <div class="form-grid" style="margin-top:0;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));">
+        <div class="field"><label>Where you pay income tax</label>
+          <select id="taxRegion">${!taxRegionChosen() ? `<option value="" selected>Choose…</option>` : ""}${TAX_REGION_ORDER.map(r=>`<option value="${r}" ${taxSettings().region===r?"selected":""}>${RestockTax.REGIONS[r].label}</option>`).join("")}</select></div>
+        <div class="field"><label>Accounting basis</label>
+          <select id="taxBasis"><option value="cash" ${t.basis==="cash"?"selected":""}>Cash basis (HMRC default)</option><option value="traditional" ${t.basis==="traditional"?"selected":""}>Traditional (accruals)</option></select></div>
+        <div class="field"><label>PAYE employment income ${cfg.label}</label><input type="number" step="0.01" id="taxEmp" value="${pos.inc.employment||""}" placeholder="0"></div>
+        <div class="field"><label>Other taxable income ${cfg.label}</label><input type="number" step="0.01" id="taxOther" value="${pos.inc.other||""}" placeholder="0"></div>
+      </div>
+      <div class="field" style="margin-bottom:8px;"><label>Expense tags that are NOT business costs (left out of profit)</label>
+        <div class="chip-row">${EXPENSE_TAGS.map(tag=>`<label class="pill-check"><input type="checkbox" data-tax-excl="${escapeAttr(tag)}" ${t.excludedTags.includes(tag)?"checked":""}> ${escapeHTML(tag)}</label>`).join("")}</div></div>
+      <div class="field" style="margin-bottom:8px;"><label>Expense tags that are postage</label>
+        <div class="chip-row">${EXPENSE_TAGS.map(tag=>`<label class="pill-check"><input type="checkbox" data-tax-post="${escapeAttr(tag)}" ${t.postageTags.includes(tag)?"checked":""}> ${escapeHTML(tag)}</label>`).join("")}</div></div>
+      <button class="btn-small" id="taxRatesBtn">${taxUI.showRates?"Hide":"View / edit"} ${escapeHTML(cfg.label)} rates</button>
+      ${taxUI.showRates ? taxRatesEditorHTML(pos) : ""}
+    </div>
+
+    <div class="section-title"><span>How this is worked out</span></div>
+    <div class="card panel assumptions">
+      <ul>
+        <li>These are <strong>estimates</strong> to help you save. Your real bill is whatever your Self Assessment return says.</li>
+        <li>${escapeHTML(cfg.regionLabel)} income tax bands for ${escapeHTML(cfg.label)} (${cfg.bands.map(b=>b.name+" "+pct(b.rate)).join(", ")}), Personal Allowance ${fmtMoney(cfg.personalAllowance)} (reduced by £1 for every £2 over ${fmtMoney(cfg.paTaperFrom)}), Class 4 NI ${pct(cfg.class4.main)} from ${fmtMoney(cfg.class4.lower)} to ${fmtMoney(cfg.class4.upper)} then ${pct(cfg.class4.additional)}. Source: ${escapeHTML(cfg.source)}${cfg.overridden?" — with your edits":""}.</li>
+        <li>Class 2 NI isn't compulsory any more, so it's left out. Your PAYE tax is assumed to be collected correctly by your employer; only the extra tax your trading profit causes is counted.</li>
+        <li><strong>Cash basis</strong> (HMRC's default for sole traders): stock is a cost when you pay for it. <strong>Traditional</strong>: only the cost of what sold counts; unsold stock stays as stock. Stock is never counted as both an expense and cost of goods sold.</li>
+        <li>Stock counts as bought on its purchase date. Cancelled orders and preorders that haven't been charged (Pokémon Center charges on dispatch) are left out. Imports that haven't arrived count at their landed cost on their order date.</li>
+        <li>Revenue is the sale price less refunds. eBay's "Sold" amount already excludes postage paid by the buyer and buyer protection. Cancelled eBay sales are removed entirely.</li>
+        <li>Where the £${cfg.tradingAllowance.toLocaleString()} trading allowance gives a lower profit than your actual costs, it's used instead (you can't claim both).</li>
+        <li>Savings and dividend income aren't included (they're taxed on UK-wide rates).</li>
+      </ul>
+    </div>
+    <div style="height:30px;"></div>
+  `;
+}
+
+function taxRatesEditorHTML(pos){
+  const c = pos.cfg;
+  return `
+    <div class="rates-editor">
+      <div class="hint" style="margin:10px 0;">${escapeHTML(c.regionLabel)} bands, set on taxable income (after the Personal Allowance) the way the government publishes them. Change these only if the government changes them; leave blank to use the defaults.</div>
+      <table class="data-table">
+        <thead><tr><th>Band</th><th>Up to (taxable £)</th><th>Rate %</th></tr></thead>
+        <tbody>${c.bands.map((b,ix)=>`<tr style="cursor:default;"><td>${escapeHTML(b.name)}</td><td>${b.upTo==null?'<span class="dim">no limit</span>':`<input class="inline-num" type="number" data-band-up="${ix}" value="${b.upTo}">`}</td><td><input class="inline-num" type="number" step="0.01" data-band-rate="${ix}" value="${+(b.rate*100).toFixed(2)}"></td></tr>`).join("")}</tbody>
+      </table>
+      <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">
+        <div class="field"><label>Personal Allowance</label><input type="number" id="rtPA" value="${c.personalAllowance}"></div>
+        <div class="field"><label>Class 4 lower limit</label><input type="number" id="rtC4L" value="${c.class4.lower}"></div>
+        <div class="field"><label>Class 4 upper limit</label><input type="number" id="rtC4U" value="${c.class4.upper}"></div>
+        <div class="field"><label>Class 4 main %</label><input type="number" step="0.01" id="rtC4M" value="${+(c.class4.main*100).toFixed(2)}"></div>
+        <div class="field"><label>Class 4 upper %</label><input type="number" step="0.01" id="rtC4A" value="${+(c.class4.additional*100).toFixed(2)}"></div>
+        <div class="field"><label>VAT threshold</label><input type="number" id="rtVAT" value="${c.vatThreshold}"></div>
+      </div>
+      <div style="display:flex;gap:8px;"><button class="btn-small" id="rtSave">Save rates for ${escapeHTML(c.label)}</button><button class="btn-small" id="rtReset">Reset to published rates</button></div>
+    </div>`;
+}
+
+function attachTaxEvents(){
+  const t = taxSettings();
+  const rerender = ()=>{ saveState(); renderView(); };
+  document.querySelectorAll("[data-tax-year]").forEach(b=>b.addEventListener("click", ()=>{ taxUI.year = b.dataset.taxYear; renderView(); }));
+  document.querySelectorAll("[data-tax-period]").forEach(b=>b.addEventListener("click", ()=>{ taxUI.period = b.dataset.taxPeriod; if(taxUI.period==="month" && taxUI.month==null){ const now = todayISO(); const y = parseInt(taxUI.year.slice(0,4),10); let m = 0; for(let i=0;i<12;i++){ const sm=(3+i)%12, sy=y+Math.floor((3+i)/12); if(`${sy}-${String(sm+1).padStart(2,"0")}-06` <= now) m = i; } taxUI.month = m; } renderView(); }));
+  document.querySelectorAll("[data-tax-q]").forEach(b=>b.addEventListener("click", ()=>{ taxUI.quarter = +b.dataset.taxQ; renderView(); }));
+  document.querySelectorAll("[data-tax-m]").forEach(b=>b.addEventListener("click", ()=>{ taxUI.period = "month"; taxUI.month = +b.dataset.taxM; renderView(); }));
+  document.querySelectorAll("[data-tax-region]").forEach(b=>b.addEventListener("click", ()=>{ t.region = b.dataset.taxRegion; showToast("Using "+RestockTax.REGIONS[t.region].label+" tax rates"); rerender(); }));
+  const reg = document.getElementById("taxRegion");
+  if(reg) reg.addEventListener("change", ()=>{ if(reg.value){ t.region = reg.value; rerender(); } });
+  const basis = document.getElementById("taxBasis");
+  if(basis) basis.addEventListener("change", ()=>{ t.basis = basis.value; rerender(); });
+  const setInc = (field, el)=>el && el.addEventListener("change", ()=>{ const k = taxUI.year; const cur = Object.assign({ employment:0, other:0 }, t.incomeByYear[k]||{}); cur[field] = Math.max(0, parseFloat(el.value)||0); t.incomeByYear[k] = cur; rerender(); });
+  setInc("employment", document.getElementById("taxEmp"));
+  setInc("other", document.getElementById("taxOther"));
+  const cash = document.getElementById("taxCash");
+  if(cash) cash.addEventListener("change", ()=>{ t.cashBalance = cash.value==="" ? null : parseFloat(cash.value); rerender(); });
+  document.querySelectorAll("[data-tax-excl]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxExcl; t.excludedTags = t.excludedTags.filter(x=>x!==tag); if(c.checked) t.excludedTags.push(tag); rerender(); }));
+  document.querySelectorAll("[data-tax-post]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxPost; t.postageTags = t.postageTags.filter(x=>x!==tag); if(c.checked) t.postageTags.push(tag); rerender(); }));
+  const rb = document.getElementById("taxRatesBtn");
+  if(rb) rb.addEventListener("click", ()=>{ taxUI.showRates = !taxUI.showRates; renderView(); });
+  const rs = document.getElementById("rtSave");
+  if(rs) rs.addEventListener("click", ()=>{
+    const cfg = RestockTax.yearConfig(taxUI.year, t.overrides, taxRegion());
+    const num = id=>{ const v = parseFloat(document.getElementById(id).value); return isNaN(v) ? null : v; };
+    const bands = cfg.bands.map((b,ix)=>{ const up = document.querySelector(`[data-band-up="${ix}"]`); const rt = document.querySelector(`[data-band-rate="${ix}"]`); return { name: b.name, upTo: up ? (parseFloat(up.value)||b.upTo) : null, rate: rt ? (parseFloat(rt.value)||0)/100 : b.rate }; });
+    for(let i=1;i<bands.length;i++){ if(bands[i].upTo!=null && bands[i-1].upTo!=null && bands[i].upTo<=bands[i-1].upTo){ showToast("Band limits must go up from one band to the next", "close"); return; } }
+    const prev = Object.assign({}, t.overrides[taxUI.year]||{});
+    // band edits are stored per band set so Scotland and the rest of the UK never overwrite each other
+    const bandsBySet = Object.assign({}, prev.bandsBySet||{}, prev.bands ? { scotland: prev.bands } : {}, { [cfg.bandSet]: bands });
+    t.overrides[taxUI.year] = { bandsBySet, personalAllowance: num("rtPA"), vatThreshold: num("rtVAT"),
+      class4: { lower: num("rtC4L"), upper: num("rtC4U"), main: num("rtC4M")!=null ? num("rtC4M")/100 : null, additional: num("rtC4A")!=null ? num("rtC4A")/100 : null } };
+    showToast("Rates saved for "+cfg.label+" ("+cfg.regionLabel+")"); rerender();
+  });
+  const rr = document.getElementById("rtReset");
+  if(rr) rr.addEventListener("click", ()=>{ delete t.overrides[taxUI.year]; showToast("Back to the published rates"); rerender(); });
+  const ex = document.getElementById("taxExportBtn");
+  if(ex) ex.addEventListener("click", exportTaxYearCSV);
+  const tr = document.getElementById("taxTrailBtn");
+  if(tr) tr.addEventListener("click", ()=>{
+    const pr = taxPeriodRange(taxUI.year); const f = financeFor(pr.start, pr.end);
+    const rows = [];
+    f.trail.sales.forEach(s=>rows.push([s.date, "Sale", s.item, s.qty, s.revenue, s.fees, s.cost, ""]));
+    f.trail.purchases.forEach(p=>rows.push([p.date, "Stock purchase", p.item, p.qty, "", "", p.cost, ""]));
+    f.trail.expenses.forEach(e=>rows.push([e.date, "Expense", e.tag, "", "", "", e.amount, e.tag]));
+    rows.sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
+    downloadCSV(`transactions-${pr.start}-to-${pr.end}.csv`, ["Date","Type","Item / tag","Qty","Revenue","Fees","Cost","Expense tag"], rows);
+  });
+}
+
+function exportTaxYearCSV(){
+  const pos = taxPosition(taxUI.year);
+  const { fin, tp, est, cfg } = pos;
+  const t = taxSettings();
+  const rows = [
+    ["Tax year", cfg.label + (pos.partial ? " (to "+pos.end+")" : "")],
+    ["Accounting basis", t.basis], ["Income tax region", cfg.regionLabel + (taxRegionChosen() ? "" : " (assumed — not chosen yet)")],
+    ["Sales (gross)", fin.grossSales], ["Refunds", fin.refunds], ["Revenue", fin.revenue],
+    ["Cost of goods sold", fin.cogs], ["Gross profit", fin.grossProfit], ["Platform fees", fin.fees],
+    ["Postage", fin.postage], ["Other allowable expenses", fin.otherExpenses], ["Expenses left out (not allowable)", fin.nonAllowableExpenses],
+    ["Net profit (traditional)", fin.netProfit], ["Stock purchases paid", fin.purchases], ["Cash-basis profit", fin.cashProfit],
+    ["Trading allowance used", tp.useAllowance ? "Yes" : "No"], ["Taxable trading profit", tp.profit],
+    ["PAYE employment income", pos.inc.employment||0], ["Other taxable income", pos.inc.other||0],
+    ["Estimated income tax on trading profit", est.incomeTax], ["Estimated Class 4 NI", est.class4.total],
+    ["Estimated total to put aside", est.total], ["Stock on hand at cost (now)", fin.inventoryValue],
+    ["Rates source", cfg.source + (cfg.overridden ? " (edited)" : "")]
+  ];
+  Object.keys(fin.expensesByTag).forEach(k=>rows.push(["Expenses: "+k, fin.expensesByTag[k]]));
+  downloadCSV(`tax-summary-${pos.key}.csv`, ["Line","Amount"], rows);
+}
+
 /* ---------------- Invoice Generator ---------------- */
 
 let invoiceUI = { subTab: "create" };
@@ -6692,7 +7392,7 @@ function expensesResultsHTML(){
       <table class="data-table">
         <thead><tr><th>Date</th><th>Tag</th><th>Description</th><th>Source</th><th style="text-align:right;">Amount</th><th></th></tr></thead>
         <tbody>
-          ${filtered.map(e=>`
+          ${filtered.slice(0, listLimit.expenses||LIST_PAGE).map(e=>`
             <tr>
               <td class="mono dim">${formatDate(e.date)}</td>
               <td><span style="font-size:12px;font-weight:600;color:var(--text-dim);">${escapeHTML(e.tag)}</span></td>
@@ -6705,6 +7405,7 @@ function expensesResultsHTML(){
         </tbody>
       </table>
     </div>
+    ${showMoreHTML("expenses", Math.min(filtered.length, listLimit.expenses||LIST_PAGE), filtered.length)}
   `;
 }
 
@@ -6712,25 +7413,14 @@ function renderExpensesResults(){
   const container = document.getElementById("expensesResultsContainer");
   if(!container) return;
   container.innerHTML = expensesResultsHTML();
-  document.querySelectorAll("[data-remove-expense]").forEach(btn=>{
-    btn.addEventListener("click", ()=>{
-      state.expenses = state.expenses.filter(e=>e.id!==btn.dataset.removeExpense);
-      saveState();
-      renderExpensesResults();
-    });
-  });
+  bindExpenseRows();
 }
-
-function attachExpensesEvents(){
-  document.getElementById("expenseTagFilterSelect").addEventListener("change", e=>{
-    expensesUI.tagFilter = e.target.value; renderExpensesResults();
-  });
-  document.getElementById("addExpenseBtn").addEventListener("click", openAddExpenseModal);
+// One delete path for every expense row, so a deleted recurring charge is
+// always remembered and never re-added by its rule.
+function bindExpenseRows(){
   document.querySelectorAll("[data-remove-expense]").forEach(btn=>{
     btn.addEventListener("click", ()=>{
       const id = btn.dataset.removeExpense;
-      // Remember recurring occurrences that were deleted, so the generator
-      // doesn't just re-add them on the next run.
       if(id.indexOf("rec:")===0){
         if(!state.deletedExpenseIds || typeof state.deletedExpenseIds!=="object") state.deletedExpenseIds = {};
         state.deletedExpenseIds[id] = true;
@@ -6740,6 +7430,16 @@ function attachExpensesEvents(){
       renderView();
     });
   });
+  const more = document.querySelector('[data-show-more="expenses"]');
+  if(more) more.addEventListener("click", ()=>{ listLimit.expenses = (listLimit.expenses||LIST_PAGE) + LIST_PAGE*2; renderExpensesResults(); });
+}
+
+function attachExpensesEvents(){
+  document.getElementById("expenseTagFilterSelect").addEventListener("change", e=>{
+    expensesUI.tagFilter = e.target.value; listLimit.expenses = LIST_PAGE; renderExpensesResults();
+  });
+  document.getElementById("addExpenseBtn").addEventListener("click", openAddExpenseModal);
+  bindExpenseRows();
   document.querySelectorAll("[data-stop-recurring]").forEach(btn=>{
     btn.addEventListener("click", ()=>{
       const rule = (state.recurringExpenses||[]).find(r=>r.id===btn.dataset.stopRecurring);
@@ -6904,8 +7604,7 @@ function ensureEditState(item){
     editState = {
       id: item.id,
       name: item.name,
-      category: CATEGORIES.includes(item.category) ? item.category : "Other",
-      customCategory: CATEGORIES.includes(item.category) ? "" : item.category,
+      ...categoryFormInit(item.category, item.subcategory), catTouched: true, itemId: item.id,
       quantityPurchased: item.quantityPurchased,
       purchasePricePerUnit: item.purchasePricePerUnit,
       retailer: item.retailer,
@@ -6933,7 +7632,7 @@ function detailHTML(itemId){
         ${itemThumb(item, 52)}
         <div style="min-width:0;">
           <h2>${escapeHTML(item.name)} ${item.isPreorder ? `<span class="status-chip chip-shipped" style="vertical-align:middle;">Preorder</span>` : ""} ${item.isPreorder && item.presale ? `<span style="vertical-align:middle;">${presaleChipHTML(item.presale)}</span>` : ""}</h2>
-          <div class="meta">${escapeHTML(item.category)} · ${escapeHTML(item.retailer||"Unknown retailer")}${item.isPreorder && item.expectedArrival ? ` · Expected ${formatDate(item.expectedArrival)}` : ""}</div>
+          <div class="meta">${escapeHTML(categoryLabel(item))} · ${escapeHTML(item.retailer||"Unknown retailer")}${item.isPreorder && item.expectedArrival ? ` · Expected ${formatDate(item.expectedArrival)}` : ""}</div>
         </div>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -7003,17 +7702,7 @@ function detailHTML(itemId){
           <label>Item name</label>
           <input type="text" id="e-name" value="${escapeAttr(e.name)}">
         </div>
-        <div class="field">
-          <label>Category</label>
-          <select id="e-category">
-            ${CATEGORIES.map(c=>`<option value="${c}" ${e.category===c?"selected":""}>${c}</option>`).join("")}
-          </select>
-        </div>
-        ${e.category==="Other" ? `
-        <div class="field">
-          <label>Custom category</label>
-          <input type="text" id="e-customCategory" value="${escapeAttr(e.customCategory)}">
-        </div>` : `<div></div>`}
+        ${categoryFieldsHTML("e", e)}<div></div>
         <div class="field">
           <label>Quantity purchased ${minQty>0 ? `(min ${minQty} — already sold)` : ""}</label>
           <input type="number" id="e-qty" value="${e.quantityPurchased}" min="${minQty}" step="1">
@@ -7120,8 +7809,7 @@ function attachDetailEvents(){
 
   const byId = id => document.getElementById(id);
   byId("e-name").addEventListener("input", e=>{ editState.name = e.target.value; });
-  byId("e-category").addEventListener("change", e=>{ editState.category = e.target.value; renderView(); });
-  if(byId("e-customCategory")) byId("e-customCategory").addEventListener("input", e=>{ editState.customCategory = e.target.value; });
+  bindCategoryFields("e", editState);
   byId("e-qty").addEventListener("input", e=>{ editState.quantityPurchased = e.target.value; updateEditTotalDisplay(); });
   byId("e-price").addEventListener("input", e=>{ editState.purchasePricePerUnit = e.target.value; updateEditTotalDisplay(); });
   byId("e-retailer").addEventListener("input", e=>{ editState.retailer = e.target.value; });
@@ -7148,7 +7836,7 @@ function attachDetailEvents(){
     if(isNaN(price) || price < 0){ showToast("Enter a valid price", "close"); return; }
 
     item.name = editState.name.trim();
-    item.category = editState.category==="Other" && editState.customCategory.trim() ? editState.customCategory.trim() : editState.category;
+    { const cc = commitCategory(editState); item.category = cc.category; item.subcategory = cc.subcategory; }
     item.quantityPurchased = qty;
     item.purchasePricePerUnit = price;
     item.retailer = editState.retailer.trim();
@@ -7347,7 +8035,12 @@ function confirmSale(){
     ebayOrderId: pend ? (pend.ebayOrderId||pend.saleOrderNumber||undefined) : undefined,
     ebayLineId: pend ? (pend.ebayLineId||undefined) : undefined
   });
-  if(pend){ ebayLearnFromMatch(pend, item); }
+  if(pend){
+    ebayLearnFromMatch(pend, item);
+    const ns = item.sales[item.sales.length-1];
+    pushMatchHistory({ source: "manual", orderId: pend.ebayOrderId||pend.saleOrderNumber||null, title: pend.productNameHint||"", itemName: item.name,
+      qty: ns.quantitySold, total: saleRevenue(ns), allocations: [{ itemId: item.id, saleId: ns.id, qty: ns.quantitySold }], reasons: ["Matched by hand"], pending: Object.assign({}, pend, { match: undefined }) });
+  }
   // Only clears the detected sale now that it's actually been recorded —
   // this used to happen the moment a candidate item was picked, before
   // the sale was ever confirmed, which meant cancelling the sell sheet
@@ -7356,6 +8049,7 @@ function confirmSale(){
   if(f.pendingSaleId){
     removePendingSale(f.pendingSaleId, "recorded");
     resolvePendingSalesBySku();
+    autoMatchPendingSales();
   }
   saveState();
   closeSellSheet();
@@ -7811,10 +8505,14 @@ function attachEmailEvents(){
 function openMatchSaleModal(pendingSaleId){
   const sale = state.pendingSales.find(p=>p.id===pendingSaleId);
   if(!sale) return;
-  let candidates = state.items.filter(i=>!i.isPreorder && qtyRemaining(i)>0);
-  // Sort the likely match (by product name hint from the email) to the
-  // top, so the person isn't hunting through a long list for it.
-  if(sale.sku){
+  let candidates = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0);
+  // Rank by the matcher's confidence so the likeliest items are on top.
+  const mr = runMatcherFor(sale);
+  const scoreOf = {};
+  if(mr) mr.candidates.forEach(c=>c.items.forEach(it=>{ scoreOf[it.id] = c.score; }));
+  if(mr){
+    candidates = candidates.slice().sort((a,b)=>(scoreOf[b.id]||0)-(scoreOf[a.id]||0) || String(a.purchaseDate||"").localeCompare(String(b.purchaseDate||"")));
+  } else if(sale.sku){
     const sk = normSku(sale.sku);
     candidates = candidates.slice().sort((a,b)=> (normSku(a.sku)===sk?0:1) - (normSku(b.sku)===sk?0:1));
   }
@@ -7834,6 +8532,7 @@ function openMatchSaleModal(pendingSaleId){
           <button class="icon-btn" id="closeMatch">${ICONS.close}</button>
         </div>
         <div class="modal-body">
+          <div class="modal-search search-bar" style="max-width:none;margin-bottom:10px;">${ICONS.search}<input type="text" id="matchFilter" placeholder="Filter items"></div>
           <div class="hint" style="margin-bottom:14px;">${escapeHTML(sale.platform||"Unknown")} · ${formatDate(sale.saleDate)} · ${sale.netAmount!=null?fmtMoney(sale.netAmount):"amount unknown"}${sale.productNameHint ? ` · likely "${escapeHTML(sale.productNameHint)}"` : ""}</div>
           ${candidates.length===0 ? `
             <div class="pending-empty">No in-stock items to match against.</div>
@@ -7843,10 +8542,10 @@ function openMatchSaleModal(pendingSaleId){
                 <thead><tr><th>Item</th><th>Left</th><th></th></tr></thead>
                 <tbody>
                   ${candidates.map(i=>{
-                    const likely = sale.productNameHint && namesLikelyMatch(i.name, sale.productNameHint);
+                    const likely = mr ? (scoreOf[i.id]||0)>=0.55 : (sale.productNameHint && namesLikelyMatch(i.name, sale.productNameHint));
                     return `
-                    <tr ${likely ? `style="background:var(--violet-bg);"` : ""}>
-                      <td style="font-weight:600;">${escapeHTML(i.name)} ${likely ? `<span class="status-chip chip-confirmed" style="vertical-align:middle;">Likely match</span>` : ""}</td>
+                    <tr data-name="${escapeAttr(i.name.toLowerCase())}" ${likely ? `style="background:var(--violet-bg);"` : ""}>
+                      <td style="font-weight:600;">${escapeHTML(i.name)} ${scoreOf[i.id]!=null && scoreOf[i.id]>=0.25 ? confPill(scoreOf[i.id]) : ""}</td>
                       <td class="mono dim">${qtyRemaining(i)}</td>
                       <td style="text-align:right;"><button class="btn-small" data-pick="${i.id}">Select</button></td>
                     </tr>
@@ -7862,6 +8561,8 @@ function openMatchSaleModal(pendingSaleId){
   `;
   document.getElementById("closeMatch").addEventListener("click", ()=>{ document.getElementById("modalRoot").innerHTML = ""; });
   document.getElementById("createItemFromSaleBtn").addEventListener("click", ()=>{ openCreateItemFromSaleModal(sale); });
+  const mf = document.getElementById("matchFilter");
+  if(mf) mf.addEventListener("input", ()=>{ const q = mf.value.trim().toLowerCase(); document.querySelectorAll("#matchBackdrop tr[data-name]").forEach(tr=>{ tr.style.display = !q || tr.dataset.name.includes(q) ? "" : "none"; }); });
   document.querySelectorAll("[data-pick]").forEach(btn=>{
     btn.addEventListener("click", ()=>{
       const itemId = btn.dataset.pick;
@@ -7888,7 +8589,7 @@ function openCreateItemFromSaleModal(sale){
   createFromSaleState = {
     pendingSaleId: sale.id,
     name: sale.productNameHint || "",
-    category: CATEGORIES[0],
+    ...categoryFormInit(allCategories()[0], ""), catTouched: false,
     cost: "",
     quantity: qty,
     salePrice: String(perUnitPrice.toFixed(2)),
@@ -7897,6 +8598,7 @@ function openCreateItemFromSaleModal(sale){
     date: sale.saleDate || todayISO()
   };
   renderCreateItemFromSaleModal();
+  autoPickCategory("cfs", createFromSaleState, createFromSaleState.name);
 }
 
 function renderCreateItemFromSaleModal(){
@@ -7916,12 +8618,7 @@ function renderCreateItemFromSaleModal(){
             <input type="text" id="cfs-name" value="${escapeAttr(f.name)}" placeholder="e.g. Charizard VMAX Booster Box">
           </div>
           <div class="form-grid">
-            <div class="field">
-              <label>Category</label>
-              <select id="cfs-category">
-                ${CATEGORIES.map(c=>`<option ${f.category===c?"selected":""}>${c}</option>`).join("")}
-              </select>
-            </div>
+            ${categoryFieldsHTML("cfs", f)}
             <div class="field">
               <label>Quantity sold</label>
               <input type="number" id="cfs-quantity" value="${f.quantity}" min="1" step="1">
@@ -7956,8 +8653,10 @@ function renderCreateItemFromSaleModal(){
     </div>
   `;
   document.getElementById("closeCreateFromSale").addEventListener("click", ()=>{ document.getElementById("modalRoot").innerHTML=""; });
-  document.getElementById("cfs-name").addEventListener("input", e=>{ f.name = e.target.value; });
-  document.getElementById("cfs-category").addEventListener("change", e=>{ f.category = e.target.value; });
+  const cfsAuto = debounce(()=>autoPickCategory("cfs", f, f.name), 250);
+  document.getElementById("cfs-name").addEventListener("input", e=>{ f.name = e.target.value; cfsAuto(); });
+  bindCategoryFields("cfs", f);
+
   document.getElementById("cfs-quantity").addEventListener("input", e=>{ f.quantity = e.target.value; });
   document.getElementById("cfs-cost").addEventListener("input", e=>{ f.cost = e.target.value; });
   document.getElementById("cfs-saleprice").addEventListener("input", e=>{ f.salePrice = e.target.value; });
@@ -7976,7 +8675,7 @@ function renderCreateItemFromSaleModal(){
     if(isNaN(salePrice) || salePrice<0){ showToast("Enter a valid sale price", "close"); return; }
 
     const item = {
-      id: uid(), name, category: f.category, quantityPurchased: qty, purchasePricePerUnit: cost,
+      id: uid(), name, ...commitCategory(f), quantityPurchased: qty, purchasePricePerUnit: cost,
       retailer: "", purchaseDate: f.date, notes: "Created from a detected sale — purchase details are a best guess, please double check.",
       isPreorder: false, expectedArrival: null, isCancelled: false, image: null,
       sales: [{
@@ -7991,7 +8690,13 @@ function renderCreateItemFromSaleModal(){
       if(pend2.itemNumber) item.ebayItemIds = [String(pend2.itemNumber)];
       if(pend2.ebayOrderId||pend2.saleOrderNumber){ item.sales[0].ebayOrderId = pend2.ebayOrderId||pend2.saleOrderNumber; item.sales[0].ebayLineId = pend2.ebayLineId||undefined; }
     }
+    if(pend2){
+      ebayLearnFromMatch(pend2, item);
+      pushMatchHistory({ source: "manual", orderId: pend2.ebayOrderId||pend2.saleOrderNumber||null, title: pend2.productNameHint||"", itemName: item.name,
+        qty, total: salePrice*qty, allocations: [{ itemId: item.id, saleId: item.sales[0].id, qty }], reasons: ["New item created from the sale"], pending: Object.assign({}, pend2, { match: undefined }) });
+    }
     removePendingSale(f.pendingSaleId, "recorded");
+    autoMatchPendingSales();
     saveState();
     document.getElementById("modalRoot").innerHTML = "";
     showToast(`${name} created and marked sold`);
@@ -8070,6 +8775,7 @@ async function connectEmailAccount(){
 async function syncNow(silent){
   if(!emailUI.accounts || emailUI.accounts.length===0 || emailUI.syncing) return;
   emailUI.syncing = true;
+  setTimeout(()=>{ try{ renderTopbar(); }catch(e){} }, 0);
   const syncStartedAt = Date.now();
   emailUI.syncStartedAt = syncStartedAt;
   if(!silent) refreshSettingsIfOpen();
@@ -8087,7 +8793,7 @@ async function syncNow(silent){
       refreshSettingsIfOpen();
       return;
     }
-    const { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged } = mergeSyncResults(res.results);
+    const { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged, salesAutoMatched, salesReversed } = mergeSyncResults(res.results);
     const newExpenseCount = mergeExpenseResults(res.expenseResults || []);
     state.emailLastSync = new Date().toISOString();
     saveState();
@@ -8104,11 +8810,14 @@ async function syncNow(silent){
       const extras = [];
       if(addedCount) extras.push(`${addedCount} added to stock`);
       if(cancelledCount) extras.push(`${cancelledCount} order${cancelledCount===1?"":"s"} cancelled`);
+      if(salesAutoMatched) extras.push(`${salesAutoMatched} sale${salesAutoMatched===1?"":"s"} matched automatically`);
+      if(salesReversed) extras.push(`${salesReversed} sale${salesReversed===1?"":"s"} cancelled/refunded`);
       if(newExpenseCount) extras.push(`${newExpenseCount} expense${newExpenseCount===1?"":"s"} tracked`);
       // One persistent toast carrying the full diagnostic chain, so a sync
       // that under-counts can be pinned to the exact stage without the number
       // being overwritten by a second toast.
-      const diagLine = res.diag ? ` · Smyths in window ${d.smyWindow} (seenSkip ${d.smySeenSkip}, kwFail ${d.smyKwFail}, BLOCKED ${d.smyExcl}) → reached ${d.smySeen} (promo ${d.smyPromo}, null ${d.smyNull}, ok ${d.smyOk}) · blockList=${d.excludeCount} · ${cfTotal} confs (${cfCreated} new, ${cfMerged} merged)` : "";
+      if(res.diag) console.log(`[sync] Smyths in window ${d.smyWindow} (seenSkip ${d.smySeenSkip}, kwFail ${d.smyKwFail}, blocked ${d.smyExcl}) -> reached ${d.smySeen} (promo ${d.smyPromo}, null ${d.smyNull}, ok ${d.smyOk})`);
+      const diagLine = "";
       showToast(`Synced ${elapsedSec}s — ${totalFound} found${extras.length ? `, ${extras.join(", ")}` : ""}${diagLine}`, cancelledCount ? "close" : "check");
     }
   }catch(e){
@@ -8338,6 +9047,8 @@ function processEbayOrders(orders, opts){
         }
       });
       L[key] = { sales: saleIds, at: new Date().toISOString() };
+      pushMatchHistory({ source: "csv", orderId: oid, title: line.title||"", itemName: matches[0].name, qty: allocated, total: round4(unit*allocated),
+        allocations: alloc.map((a,ix)=>({ itemId: a.it.id, saleId: saleIds[ix].saleId, qty: a.take })), score: 1, reasons: [line.sku ? "SKU "+line.sku+" matched" : "eBay item number matched"], pending: null });
       L["order:"+oid] = L["order:"+oid] || "auto";
       out.recorded++;
       ebayLog("Sold "+allocated+" × "+matches[0].name+" for "+fmtMoney(unit*allocated)+(order.buyer?" ("+order.buyer+")":"")+" — order "+oid, oid);
@@ -8369,12 +9080,195 @@ function resolvePendingSalesBySku(){
 // When a sale is matched by hand, remember what we learned so next time is automatic.
 function ebayLearnFromMatch(pending, item){
   if(!pending || !item) return;
+  if(pending.productNameHint && window.RestockMatcher){
+    if(!state.matchAliases || typeof state.matchAliases!=="object") state.matchAliases = {};
+    RestockMatcher.learn(state.matchAliases, pending.productNameHint, item.name);
+  }
   if(pending.sku && !item.sku) item.sku = pending.sku;
   if(pending.itemNumber){
     if(!Array.isArray(item.ebayItemIds)) item.ebayItemIds = [];
     if(!item.ebayItemIds.includes(String(pending.itemNumber))) item.ebayItemIds.push(String(pending.itemNumber));
   }
 }
+/* ---- Automatic matching of email-detected sales (no eBay API) ----
+   Every decision is logged in state.matchHistory so it can be reviewed and undone. */
+function matcherItems(){
+  return state.items.filter(i=>!i.isPreorder && !i.isCancelled).map(i=>({
+    id: i.id, name: i.name, sku: i.sku||null, ebayItemIds: i.ebayItemIds||[],
+    available: Math.max(0, qtyRemaining(i)), purchaseDate: i.purchaseDate||""
+  }));
+}
+function matchHistory(){ if(!Array.isArray(state.matchHistory)) state.matchHistory = []; return state.matchHistory; }
+function pushMatchHistory(e){
+  const H = matchHistory();
+  H.unshift(Object.assign({ id: uid(), at: new Date().toISOString() }, e));
+  if(H.length>500) H.length = 500;
+  return H[0];
+}
+function runMatcherFor(p, index){
+  if(!window.RestockMatcher) return null;
+  return RestockMatcher.match({ title: p.productNameHint||"", truncated: p.titleTruncated, sku: p.sku, itemNumber: p.itemNumber, quantity: p.quantitySold||1 },
+    index ? null : matcherItems(), { aliases: state.matchAliases||{}, index: index||undefined });
+}
+function summarizeMatch(r){
+  return { decision: r.decision, reasons: r.reasons, at: new Date().toISOString(),
+    candidates: r.candidates.map(c=>({ key: c.key, name: c.name, score: c.score, reasons: c.reasons, available: c.available, via: c.via, itemIds: c.items.map(i=>i.id) })) };
+}
+// Record a detected sale against stock batches (oldest first). Refuses if there
+// isn't enough stock: it never sells more than is available.
+function recordSaleAgainstItems(p, itemIds, source, info){
+  if(!window.RestockMatcher || !p) return null;
+  const qty = Math.max(1, p.quantitySold||1);
+  const batches = itemIds.map(id=>state.items.find(i=>i.id===id)).filter(Boolean)
+    .map(i=>({ id: i.id, available: Math.max(0, qtyRemaining(i)), purchaseDate: i.purchaseDate||"" }));
+  const { alloc, short } = RestockMatcher.allocateFIFO(batches, qty);
+  if(short>0 || !alloc.length) return null;
+  const oid = p.ebayOrderId || p.saleOrderNumber || null;
+  const L = ledger();
+  if(oid && (L["order:"+oid] && L["order:"+oid]!=="undone")) return null; // already recorded or cancelled
+  const total = p.netAmount!=null ? p.netAmount : (p.grossAmount||0);
+  const unit = round4(total/qty);
+  const allocations = [];
+  alloc.forEach(({id,take})=>{
+    const it = state.items.find(i=>i.id===id);
+    const sid = uid();
+    it.sales.push({ id: sid, quantitySold: take, salePricePerUnit: unit, fees: 0, platform: p.platform||"eBay",
+      saleDate: p.saleDate||todayISO(), ebayOrderId: oid||undefined, auto: source==="auto", matchSource: source });
+    allocations.push({ itemId: id, saleId: sid, qty: take });
+  });
+  if(oid) L["order:"+oid] = source;
+  if(p.matchKey) L["seen:"+p.matchKey] = "recorded";
+  state.pendingSales = state.pendingSales.filter(x=>x.id!==p.id);
+  const first = state.items.find(i=>i.id===alloc[0].id);
+  const snap = Object.assign({}, p); delete snap.match;
+  const h = pushMatchHistory({ source, orderId: oid, title: p.productNameHint||"", itemName: first ? first.name : "", qty, total,
+    allocations, score: info && info.score!=null ? info.score : null, reasons: (info && info.reasons) || [], pending: snap });
+  ebayLog((source==="auto" ? "Auto-matched: " : "Matched: ")+qty+" × "+(first?first.name:"item")+" for "+fmtMoney(total)+(oid?" — order "+oid:""), oid);
+  return h;
+}
+// Try every waiting email sale; record the confident ones, annotate the rest.
+function autoMatchPendingSales(){
+  if(!window.RestockMatcher) return 0;
+  let n = 0, again = true, guard = 0;
+  // Record what's certain first, repeating while recordings change the stock
+  // picture; only then annotate what's left, so suggestions show live stock.
+  while(again && guard++ < 5){ again = false; const before = n; n += autoMatchPass(true); if(n>before) again = true; }
+  autoMatchPass(false);
+  return n;
+}
+function autoMatchPass(recordOnly){
+  let n = 0;
+  // One word index per pass; rebuilt only after a sale changes the stock.
+  let index = null;
+  state.pendingSales.slice().forEach(p=>{
+    if(p.apiOrder) return;                       // CSV/API lines use the SKU engine
+    if(!state.pendingSales.some(x=>x.id===p.id)) return;
+    if(!index) index = RestockMatcher.buildIndex(matcherItems());
+    const r = runMatcherFor(p, index);
+    if(!r) return;
+    const dupe = pendingLooksRecorded(p);
+    if(r.decision==="auto" && !p.noAuto && !p.legacy && !dupe){
+      const h = recordSaleAgainstItems(p, r.best.items.map(i=>i.id), "auto", { score: r.best.score, reasons: r.best.reasons.concat(r.reasons) });
+      if(h){
+        n++;
+        // update stock counts in the index instead of rebuilding it
+        const g = index.groups.get(r.best.key);
+        if(g){ g.items.forEach(x=>{ const it = state.items.find(i=>i.id===x.id); x.available = it ? Math.max(0, qtyRemaining(it)) : 0; }); g.available = g.items.reduce((t,x)=>t+x.available,0); }
+        return;
+      }
+    }
+    if(recordOnly) return;
+    const m = summarizeMatch(r);
+    if(m.decision==="auto") m.decision = "review";   // held back (undone, pre-upgrade or possible duplicate)
+    if(dupe) m.reasons = ["A sale with the same date and amount is already recorded — check it isn't a duplicate"].concat(m.reasons);
+    if(p.legacy) m.reasons = ["Detected before automatic matching was switched on — confirm to be safe"].concat(m.reasons);
+    if(p.noAuto) m.reasons = ["This sale was undone, so it won't be matched automatically again"].concat(m.reasons);
+    p.match = m;
+  });
+  return n;
+}
+function liveAvailable(itemIds){ return (itemIds||[]).reduce((s,id)=>{ const it = state.items.find(i=>i.id===id); return s + (it ? Math.max(0, qtyRemaining(it)) : 0); }, 0); }
+// Confirm a suggestion from the review queue in one click.
+function confirmSuggestedMatch(pendingId, key){
+  const p = state.pendingSales.find(x=>x.id===pendingId);
+  if(!p || !p.match) return false;
+  const c = p.match.candidates.find(x=>x.key===key);
+  if(!c) return false;
+  const h = recordSaleAgainstItems(p, c.itemIds, "manual", { score: c.score, reasons: c.reasons });
+  if(!h) return false;
+  const item = state.items.find(i=>i.id===h.allocations[0].itemId);
+  ebayLearnFromMatch(p, item);
+  autoMatchPendingSales();   // what was just learned may settle others
+  return true;
+}
+// Undo a recorded match: removes the sales (stock comes back) and puts the
+// detected sale back in the review queue.
+function undoMatch(hid){
+  const e = matchHistory().find(x=>x.id===hid);
+  if(!e || e.undone || e.reversed || !(e.allocations||[]).length) return false;
+  e.allocations.forEach(a=>{ const it = state.items.find(i=>i.id===a.itemId); if(it) it.sales = it.sales.filter(s=>s.id!==a.saleId); });
+  const L = ledger();
+  if(e.orderId){
+    Object.keys(L).forEach(k=>{ if(k.startsWith("ebay:"+e.orderId+":")) delete L[k]; });
+    L["order:"+e.orderId] = e.pending ? "undone" : "manual";   // CSV lines stay out of re-imports
+  }
+  if(e.pending){
+    if(e.pending.matchKey) delete L["seen:"+e.pending.matchKey];
+    state.pendingSales.unshift(Object.assign({}, e.pending, { id: uid(), noAuto: true, reason: "Sale undone — choose the right item" }));
+  }
+  if(e.title && state.matchAliases && window.RestockMatcher){
+    const k = RestockMatcher.normalize(e.title);
+    if(state.matchAliases[k] && state.matchAliases[k].key===RestockMatcher.groupKey(e.itemName)) delete state.matchAliases[k];
+  }
+  e.undone = new Date().toISOString();
+  ebayLog("Undone: "+e.qty+" × "+(e.itemName||"item")+(e.orderId?" — order "+e.orderId:"")+" (stock returned)", e.orderId);
+  autoMatchPendingSales();
+  return true;
+}
+// eBay cancellation / refund for one of YOUR sales. Emails about orders you
+// bought on eBay carry order numbers that match none of your sales, so they do nothing.
+function reverseEbayOrder(oid, kind, amount){
+  if(!oid) return "none";
+  const L = ledger();
+  const sales = [];
+  state.items.forEach(it=>it.sales.forEach(s=>{ if(s.ebayOrderId===oid) sales.push({ it, s }); }));
+  const pend = state.pendingSales.filter(p=>p.ebayOrderId===oid || p.saleOrderNumber===oid);
+  if(!sales.length && !pend.length) return "none";
+  if(kind==="cancel"){
+    if(L["cancel:"+oid]) return "skip";
+    L["cancel:"+oid] = true;
+    const qty = sales.reduce((t,x)=>t+x.s.quantitySold,0);
+    const name = sales[0] ? sales[0].it.name : (pend[0] && pend[0].productNameHint) || "item";
+    sales.forEach(({it,s})=>{ it.sales = it.sales.filter(x=>x.id!==s.id); });
+    state.pendingSales = state.pendingSales.filter(p=>!(p.ebayOrderId===oid || p.saleOrderNumber===oid));
+    Object.keys(L).forEach(k=>{ if(k.startsWith("ebay:"+oid+":")) delete L[k]; });
+    L["order:"+oid] = "cancelled";
+    matchHistory().forEach(e=>{ if(e.orderId===oid && !e.undone) e.reversed = "cancelled"; });
+    pushMatchHistory({ source: "cancel", orderId: oid, itemName: name, qty, allocations: [], reasons: ["eBay cancellation email"] });
+    ebayLog("Order "+oid+" was cancelled — "+(qty ? qty+" × "+name+" returned to stock" : "detected sale removed"), oid);
+    return "cancelled";
+  }
+  if(kind==="refund"){
+    if(!sales.length) return "none";
+    const rk = "refund:"+oid+":"+(amount!=null ? amount : "full");
+    if(L[rk]) return "skip";
+    L[rk] = true;
+    const gross = sales.reduce((t,{s})=>t + s.salePricePerUnit*s.quantitySold - (s.refunded||0), 0);
+    const amt = Math.min(gross, amount!=null ? amount : gross);   // refunded postage isn't sale revenue
+    let left = amt;
+    sales.forEach(({s}, i)=>{
+      const room = s.salePricePerUnit*s.quantitySold - (s.refunded||0);
+      const share = i===sales.length-1 ? left : Math.min(room, round4(amt * room/(gross||1)));
+      const add = Math.min(room, share);
+      s.refunded = round4((s.refunded||0) + add); left -= add;
+    });
+    pushMatchHistory({ source: "refund", orderId: oid, itemName: sales[0].it.name, qty: 0, total: amt, allocations: [], reasons: ["eBay refund email"] });
+    ebayLog("Refund of "+fmtMoney(amt)+" on order "+oid+" ("+sales[0].it.name+") — taken off the sale. If the item came back, use Undo in the match history to return it to stock.", oid);
+    return "refunded";
+  }
+  return "none";
+}
+
 // Called when a pending sale leaves the queue for any reason: never let it be re-detected.
 function ledgerMarkPending(p, how){
   if(!p) return;
@@ -8395,9 +9289,12 @@ function pendingLooksRecorded(p){
   if(p.apiOrder) return false;
   const net = p.netAmount, d = p.saleDate;
   if(net==null) return false;
+  const oid = p.ebayOrderId || p.saleOrderNumber || null;
   return state.items.some(it=>it.sales.some(s=>
     (s.platform||"")===(p.platform||"") && s.saleDate===d && Math.abs(saleNet(s)-net)<0.01 &&
-    (!p.quantitySold || s.quantitySold===p.quantitySold)));
+    (!p.quantitySold || s.quantitySold===p.quantitySold) &&
+    // a recorded sale with a DIFFERENT eBay order number is a different sale
+    !(oid && s.ebayOrderId && s.ebayOrderId!==oid)));
 }
 
 function dedupePendingSales(){
@@ -8468,73 +9365,17 @@ function parseEbayOrdersCSV(text){
 }
 
 /* ---- Sync driver ---- */
-let ebayUI = { status: null, busy: false, msg: "", ruDraft: null };
-async function ebayRefreshStatus(){
-  if(!window.marketAPI || !window.marketAPI.sellerStatus) return null;
-  try { ebayUI.status = await window.marketAPI.sellerStatus(); } catch(e){ ebayUI.status = null; }
-  return ebayUI.status;
-}
-async function ebaySyncNow(silent, sinceOverride){
-  if(!window.marketAPI || !window.marketAPI.sellerOrders) return;
-  if(ebayUI.busy) return;
-  const st = ebayUI.status || await ebayRefreshStatus();
-  if(!st || !st.connected) return;
-  if(!state.ebaySync) state.ebaySync = {};
-  ebayUI.busy = true;
-  try {
-    // eBay's order API only reaches ~90 days back, so a full resync is
-    // floored there; the CSV import covers anything older.
-    const floor = new Date(Date.now() - 89*86400000);
-    let since;
-    if(sinceOverride){
-      since = sinceOverride < floor ? floor : sinceOverride;
-    } else {
-      const last = state.ebaySync.lastSync ? new Date(new Date(state.ebaySync.lastSync).getTime() - 2*86400000) : null;
-      const tf = state.ebaySync.trackFrom ? new Date(state.ebaySync.trackFrom+"T00:00:00") : null;
-      since = last || tf || floor;
-      if(since < floor) since = floor;
-    }
-    const res = await window.marketAPI.sellerOrders(since.toISOString());
-    if(!res || !res.ok){
-      state.ebaySync.lastError = (res && res.error) || "Sync failed";
-      if(res && res.code==="noauth"){ ebayUI.status = Object.assign({}, ebayUI.status, {connected:false}); }
-      if(!silent) showToast(state.ebaySync.lastError, "close");
-    } else {
-      state.ebaySync.lastError = null;
-      const r = processEbayOrders(res.orders||[]);
-      resolvePendingSalesBySku();
-      state.ebaySync.lastSync = new Date().toISOString();
-      ebayUI.msg = "Checked "+(res.orders||[]).length+" orders: "+r.recorded+" recorded, "+r.pending+" need a look, "+r.cancelled+" cancelled";
-      if(!silent || r.recorded || r.pending || r.cancelled) showToast(ebayUI.msg);
-    }
-    saveState();
-  } catch(e){
-    state.ebaySync.lastError = e.message || String(e);
-    if(!silent) showToast(state.ebaySync.lastError, "close");
-  } finally {
-    ebayUI.busy = false;
-    if(!isTypingInField()) { if(ui.tab==="sold" || ui.tab==="stock" || ui.tab==="dashboard") render(); }
-  }
-}
-let ebaySyncTimer = null;
-function startEbaySync(){
-  if(ebaySyncTimer) return;
-  setTimeout(()=>{ ebaySyncNow(true); }, 5000);
-  ebaySyncTimer = setInterval(()=>{ ebaySyncNow(true); }, 10*60*1000);
-}
 
 /* ---- Sold tab: eBay Sync sub-tab ---- */
 function ebaySyncContentHTML(){
-  const st = ebayUI.status;
   const sync = state.ebaySync || {};
   const L = state.autoSaleLog || [];
   const noSku = state.items.filter(i=>!i.isPreorder && !i.isCancelled && qtyRemaining(i)>0 && !i.sku).length;
-  const ru = ebayUI.ruDraft!=null ? ebayUI.ruDraft : (st && st.ruName) || "";
   return `
     <div class="card" style="padding:16px;margin-bottom:12px;">
       <div style="font-weight:700;margin-bottom:6px;">How sales get recorded</div>
-      <div class="hint" style="margin:0 0 4px;">eBay's "you made the sale" emails are picked up automatically on Email Sync and listed under <strong>Detected Sales</strong>, now without duplicates — each order shows once. eBay doesn't put the listing's SKU in those emails, so matching them is still one click each.</div>
-      <div class="hint" style="margin:0;">For hands-off, SKU-certain recording, import the eBay <strong>orders report</strong> below (it includes the Custom label). Put each item's SKU in its eBay listing's Custom label first.</div>
+      <div class="hint" style="margin:0 0 4px;">eBay's "you made the sale" emails are picked up by Email Sync and <strong>matched to your stock automatically</strong> from the listing title, using learned titles, the quantity sold and what's in stock. Anything it isn't sure about waits in <strong>Detected Sales</strong> with suggestions; every decision is in <strong>Match History</strong> with an Undo. eBay cancellation and refund emails reverse the sale.</div>
+      <div class="hint" style="margin:0;">Optional: importing the eBay <strong>orders report</strong> below matches by SKU (the listing's Custom label) — useful for catching up on older sales.</div>
     </div>
 
     <div class="card" style="padding:16px;margin-bottom:12px;">
@@ -8549,7 +9390,7 @@ function ebaySyncContentHTML(){
         <label>Only record sales from</label>
         <input type="date" id="ebTrackFrom" value="${escapeAttr(sync.trackFrom||"")}">
       </div>
-      <div class="hint" style="margin-top:-4px;">Sales before this date are ignored on import and sync, so sales you've already entered by hand aren't added twice.</div>
+      <div class="hint" style="margin-top:-4px;">Sales before this date are ignored on import, so sales you've already entered by hand aren't added twice.</div>
     </div>
 
     <div class="card" style="padding:16px;margin-bottom:12px;">
@@ -8558,68 +9399,12 @@ function ebaySyncContentHTML(){
         <div style="padding:6px 0;border-top:1px solid var(--border);font-size:13px;">${escapeHTML(e.text)} <span class="hint" style="margin:0;">${new Date(e.at).toLocaleString("en-GB")}</span></div>`).join("")}
     </div>
 
-    <details class="card" style="padding:16px;" ${st && st.connected ? "open" : ""}>
-      <summary style="font-weight:700;cursor:pointer;">Advanced: live API connection (optional)</summary>
-      <div class="hint" style="margin:8px 0 10px;">Only needed for fully hands-off recording without CSVs — it reads your orders straight from eBay. Requires eBay developer Production keys and a RuName. If you don't have API access, the CSV import above does the same job by hand.</div>
-      ${!st ? `<div class="hint">Loading…</div>` : !st.hasKeys ? `
-        <div class="hint" style="color:var(--gold);">Add your eBay App ID and Cert ID first (the same ones used for Market Prices).</div>
-      ` : st.connected ? `
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <span class="status-chip chip-delivered">Connected</span>
-          <button class="btn-primary" id="ebSyncNow" style="height:36px;padding:0 16px;" ${ebayUI.busy?"disabled":""}>${ebayUI.busy?"Syncing…":"Sync now"}</button>
-          <button class="btn-small" id="ebDisconnect" style="height:36px;">Disconnect</button>
-        </div>
-        <div class="hint" style="margin-top:8px;">${sync.lastSync ? "Last sync "+new Date(sync.lastSync).toLocaleString("en-GB") : "Not synced yet"}${sync.lastError ? ` · <span style="color:var(--red);">${escapeHTML(sync.lastError)}</span>` : ""}</div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;">
-          <span class="hint" style="margin:0;">Full resync — go back</span>
-          ${lookbackControlHTML("ebResyncAmt", "ebResyncUnit", state.resync.ebayAmt, state.resync.ebayUnit)}
-          <button class="btn-small" id="ebFullResync" style="height:34px;" ${ebayUI.busy?"disabled":""}>Full resync</button>
-        </div>
-        <div class="hint" style="margin-top:-2px;">Re-reads every order in that window. Already-recorded sales are skipped, so this is safe to run. eBay only keeps about the last 90 days — use the CSV import for older.</div>
-      ` : `
-        <div class="field" style="max-width:420px;">
-          <label>eBay RuName</label>
-          <input type="text" id="ebRuName" value="${escapeAttr(ru)}" placeholder="Your-Name-YourApp-PRD-xxxxxxxx-xxxxxxxx">
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button class="btn-primary" id="ebConnect" style="height:36px;padding:0 16px;">Connect eBay</button>
-        </div>
-        <div class="hint" style="margin-top:10px;">eBay Developer Portal → your Production keyset → <em>User Tokens</em> → create a RuName (accept/decline URLs can be any https address), paste it above, then Connect.</div>
-        ${sync.lastError ? `<div class="hint" style="color:var(--red);">${escapeHTML(sync.lastError)}</div>` : ""}
-      `}
-    </details>
     <div style="height:20px;"></div>
   `;
 }
 
 function attachEbaySyncEvents(){
-  if(!ebayUI.status) ebayRefreshStatus().then(()=>{ if(ui.tab==="sold" && soldUI.subTab==="ebay" && !isTypingInField()) renderView(); });
   const $ = id=>document.getElementById(id);
-  const ruEl = $("ebRuName");
-  if(ruEl) ruEl.addEventListener("input", e=>{ ebayUI.ruDraft = e.target.value; });
-  if($("ebConnect")) $("ebConnect").addEventListener("click", async ()=>{
-    const ru = ($("ebRuName").value||"").trim();
-    if(!ru){ showToast("Paste your RuName first", "close"); return; }
-    await window.marketAPI.sellerSaveRuName(ru);
-    const res = await window.marketAPI.sellerConnect();
-    if(res && res.ok){
-      if(!state.ebaySync) state.ebaySync = {};
-      if(!state.ebaySync.trackFrom) state.ebaySync.trackFrom = todayISO();
-      saveState(); await ebayRefreshStatus(); showToast("eBay connected"); renderView();
-    } else showToast((res && res.error) || "Couldn't connect to eBay", "close");
-  });
-  if($("ebDisconnect")) $("ebDisconnect").addEventListener("click", async ()=>{
-    await window.marketAPI.sellerDisconnect(); await ebayRefreshStatus(); renderView();
-  });
-  if($("ebSyncNow")) $("ebSyncNow").addEventListener("click", ()=>{ ebaySyncNow(false).then(()=>renderView()); });
-  if($("ebFullResync")) $("ebFullResync").addEventListener("click", ()=>{
-    const amt = ($("ebResyncAmt")||{}).value, unit = ($("ebResyncUnit")||{}).value || "days";
-    const days = lookbackDays(amt, unit);
-    if(days==null){ showToast("Enter how far back to go", "close"); return; }
-    state.resync.ebayAmt = parseFloat(amt); state.resync.ebayUnit = unit; saveState();
-    const since = new Date(Date.now() - days*86400000);
-    ebaySyncNow(false, since).then(()=>renderView());
-  });
   if($("ebTrackFrom")) $("ebTrackFrom").addEventListener("change", e=>{
     if(!state.ebaySync) state.ebaySync = {};
     state.ebaySync.trackFrom = e.target.value || null; saveState(); showToast("Saved");
@@ -8703,7 +9488,7 @@ function mergeSyncResults(results){
   // lacked an extractable order number (those are the ones at risk of folding
   // together), and how many actually became new orders vs merged into one
   // that already existed.
-  let cfTotal = 0, cfNoNum = 0, cfCreated = 0, cfMerged = 0;
+  let cfTotal = 0, cfNoNum = 0, cfCreated = 0, cfMerged = 0, salesReversed = 0;
   // Oldest email first, whatever order the mailbox returned them in, so an
   // order always moves forward through its life (confirmed -> shipped ->
   // delivered/cancelled). A full re-scan used to be able to apply a
@@ -8715,7 +9500,7 @@ function mergeSyncResults(results){
       const oid = r.ebayOrderId || r.saleOrderNumber || null;
       const saleKey = oid ? "sale:order:"+oid : "sale:"+(r.fromEmail||"")+"|"+r.date+"|"+(r.netAmount||r.grossAmount||0);
       // Already recorded, already dismissed, or already waiting? Never queue it again.
-      if(oid && (L["order:"+oid] || Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":")))) return;
+      if(oid && ((L["order:"+oid] && L["order:"+oid]!=="undone") || L["cancel:"+oid] || Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":")))) return;
       if(L["seen:"+saleKey]) return;
       if(state.pendingSales.some(p=>p.matchKey===saleKey || (oid && (p.ebayOrderId===oid || p.saleOrderNumber===oid)))) return;
       state.pendingSales.unshift({
@@ -8726,9 +9511,15 @@ function mergeSyncResults(results){
         quantitySold: r.quantitySold || null,
         saleOrderNumber: r.saleOrderNumber || null, ebayOrderId: r.ebayOrderId || null,
         buyer: r.buyer || null, itemNumber: r.itemId || null,
-        productNameHint: r.productNameHint || null,
-        reason: "From an email — connect eBay sync to have these recorded automatically"
+        productNameHint: r.productNameHint || null, titleTruncated: !!r.titleTruncated,
+        reason: null
       });
+      return;
+    }
+
+    if(r.status==="ebay_reversal"){
+      const res = reverseEbayOrder(r.ebayOrderId, r.kind, r.refundAmount!=null ? r.refundAmount : null);
+      if(res==="cancelled" || res==="refunded") salesReversed++;
       return;
     }
 
@@ -9134,7 +9925,8 @@ function mergeSyncResults(results){
       // ignored, exactly like the carrier guard higher up.
     }
   });
-  return { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged };
+  const salesAutoMatched = autoMatchPendingSales();
+  return { addedCount, cancelledCount, cfTotal, cfNoNum, cfCreated, cfMerged, salesAutoMatched, salesReversed };
 }
 
 function statusRank(status){
@@ -9626,6 +10418,7 @@ function applyPostageDeltaToDeliveredStock(order, delta){
 }
 
 function addOrderLineToStock(order, line){
+  line = Object.assign({}, line, { name: canonicalName(line.name) });
   const normalizedName = normalizeForMatch(line.name);
   // Unit cost = the line's own price plus its share of any postage added
   // to the order, so Stock reflects what the items truly cost.
@@ -9649,7 +10442,7 @@ function addOrderLineToStock(order, line){
     return existingStock;
   }
   const item = {
-    id: uid(), name: line.name, category: "Other", quantityPurchased: line.quantity || 1,
+    id: uid(), name: line.name, ...autoCategoryFields(line.name, "Other"), quantityPurchased: line.quantity || 1,
     purchasePricePerUnit: unitCost, retailer: order.retailer, purchaseDate: order.orderDate || todayISO(),
     notes: order.fromEmail ? "Auto-added from email sync — please verify item name, quantity, and price." : "",
     isPreorder: false, expectedArrival: null, isCancelled: false, image: null, purchaseMethod: "online", sales: []
@@ -9689,7 +10482,7 @@ async function initUpdater(){
     }
   });
   const verLabel = document.getElementById("verLabel");
-  if(verLabel && updateState.appVersion) verLabel.textContent = `v${updateState.appVersion} · desktop`;
+  if(verLabel && updateState.appVersion) verLabel.textContent = `v${updateState.appVersion}`;
 }
 
 function renderUpdateBanner(){
@@ -10045,8 +10838,12 @@ function bootApp(){
   initUpdater();
   refreshAccountInfo(); // loads email account status regardless of active tab, so auto-sync can start
   if(dedupePendingSales()) saveState();
+  // Sales already waiting before automatic matching existed get suggestions
+  // only — some may have been entered by hand already.
+  if(!state.matchEngineV1){ state.pendingSales.forEach(p=>{ if(!p.apiOrder) p.legacy = true; }); state.matchEngineV1 = true; }
+  autoMatchPendingSales();
+  saveState();
   applyRecurringExpenses();
-  ebayRefreshStatus().then(()=>startEbaySync());
   if(state.__pkcBackfillCount){
     const n = state.__pkcBackfillCount;
     delete state.__pkcBackfillCount;
@@ -10054,87 +10851,6 @@ function bootApp(){
     showToast(`Added ${n} product${n===1?"":"s"} that were missing from your PKC orders — the full details were already there, just hadn't been tracked as their own items yet.`);
     if(ui.tab==="orders") renderView();
   }
-}
-
-async function bootWithLicenseGate(){
-  if(!window.licenseAPI){
-    // Dev/unpackaged context without the preload bridge — just boot normally.
-    bootApp();
-    return;
-  }
-  const status = await window.licenseAPI.getStatus();
-  if(!status.activated){
-    showActivationScreen();
-    return;
-  }
-  licenseExpiresAt = status.expiresAt || null;
-  // Already activated — boot immediately rather than blocking on a network
-  // round-trip every launch. Re-checks with Whop in the background only
-  // when it's actually due (once a week), and only locks the app back out
-  // on an explicit "invalid" response — never just because the check
-  // couldn't reach the internet, so a paying customer without wifi for a
-  // few days isn't locked out of software they already own.
-  bootApp();
-  if(status.needsRevalidation){
-    window.licenseAPI.revalidate().then(res=>{
-      if(!res.ok && res.error!=="network" && res.error!=="config" && res.error!=="unexpected"){
-        showActivationScreen(true);
-      } else if(res.ok && res.expiresAt !== licenseExpiresAt){
-        licenseExpiresAt = res.expiresAt || null;
-        if(!isTypingInField()) render(); // sidebar footer needs a full rebuild to pick this up, not just renderView()
-      }
-    });
-  }
-}
-
-function showActivationScreen(wasRevoked){
-  const app = document.getElementById("app");
-  app.innerHTML = `
-    <div style="grid-column:1/-1;height:100vh;display:flex;align-items:center;justify-content:center;">
-      <div class="card" style="width:420px;padding:32px;text-align:center;">
-        <div style="width:60px;height:60px;border-radius:15px;background:linear-gradient(135deg,var(--violet),var(--magenta));display:flex;align-items:center;justify-content:center;margin:0 auto 20px;color:#fff;">
-          ${ICONS.stock}
-        </div>
-        <h2 style="margin-bottom:8px;">Activate Restock</h2>
-        <div class="hint" style="margin-bottom:20px;">${wasRevoked ? "Your license couldn't be reverified — enter your key again to keep using Restock." : "Enter the license key from your Whop purchase to get started."}</div>
-        <div class="field" style="text-align:left;margin-bottom:6px;">
-          <input type="text" id="licenseKeyInput" placeholder="License key" autocomplete="off">
-        </div>
-        <div id="activationError" style="color:var(--red);font-size:13px;margin-bottom:14px;min-height:16px;text-align:left;"></div>
-        <button class="btn-primary block" id="activateBtn">Activate</button>
-        <div class="hint" style="margin-top:18px;">Don't have a key yet? <a href="#" id="getKeyLink" style="color:var(--violet);text-decoration:none;">Get one on Whop</a></div>
-      </div>
-    </div>
-  `;
-  const input = document.getElementById("licenseKeyInput");
-  const errorEl = document.getElementById("activationError");
-  const btn = document.getElementById("activateBtn");
-
-  async function tryActivate(){
-    const key = input.value.trim();
-    if(!key){ errorEl.textContent = "Enter a license key."; return; }
-    btn.disabled = true;
-    btn.textContent = "Activating…";
-    errorEl.textContent = "";
-    const res = await window.licenseAPI.activate(key);
-    if(res.ok){
-      bootApp();
-    } else {
-      errorEl.textContent = res.error || "Activation failed.";
-      btn.disabled = false;
-      btn.textContent = "Activate";
-    }
-  }
-
-  btn.addEventListener("click", tryActivate);
-  input.addEventListener("keydown", e=>{ if(e.key==="Enter") tryActivate(); });
-  input.focus();
-
-  const getKeyLink = document.getElementById("getKeyLink");
-  getKeyLink.addEventListener("click", (e)=>{
-    e.preventDefault();
-    if(window.shellAPI) window.shellAPI.openExternal("https://whop.com/restock");
-  });
 }
 
 /* ---------------- Boot ---------------- */
@@ -10157,4 +10873,4 @@ document.addEventListener("keydown", (e)=>{
 });
 
 applyTheme(state.colorScheme);
-bootWithLicenseGate();
+bootApp();
