@@ -51,11 +51,63 @@ const AUTO_SYNC_INTERVAL_MS = 60 * 1000;
 
 const STORAGE_KEY = "ledgerAppState.v1";
 
+// Repairs stored data so one bad record can never stop the app opening:
+// missing/garbled lists become empty lists, numbers become numbers, and
+// every item gets a sales list. Nothing valid is changed.
+function normalizeState(st){
+  if(!st || typeof st!=="object" || Array.isArray(st)) st = {};
+  const num = v => { const n = Number(v); return isFinite(n) ? n : 0; };
+  const validDate = d => typeof d==="string" && /^\d{4}-\d{2}-\d{2}/.test(d) && !isNaN(new Date(d.slice(0,10)+"T00:00:00").getTime());
+  ["items","pendingOrders","pendingSales","expenses","expenseRules","importItems","recurringExpenses"].forEach(k=>{
+    if(!Array.isArray(st[k])) st[k] = [];
+    st[k] = st[k].filter(x=>x && typeof x==="object" && !Array.isArray(x));
+  });
+  const seenIds = new Set();
+  const today = new Date(); const todayStr = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
+  st.items.forEach(it=>{
+    if(!it.id || seenIds.has(it.id)) it.id = "it" + Date.now().toString(36) + Math.random().toString(36).slice(2,8);
+    seenIds.add(it.id);
+    if(typeof it.name!=="string") it.name = it.name==null ? "Unnamed item" : String(it.name);
+    if(!it.name.trim()) it.name = "Unnamed item";
+    if(typeof it.category!=="string" || !it.category.trim()) it.category = "Other";
+    it.quantityPurchased = Math.max(0, num(it.quantityPurchased));
+    it.purchasePricePerUnit = num(it.purchasePricePerUnit);
+    if(!Array.isArray(it.sales)) it.sales = [];
+    it.sales = it.sales.filter(sa=>sa && typeof sa==="object");
+    it.sales.forEach(sa=>{
+      sa.quantitySold = num(sa.quantitySold);
+      sa.salePricePerUnit = num(sa.salePricePerUnit);
+      sa.fees = num(sa.fees);
+      if(sa.refunded!=null) sa.refunded = Math.max(0, num(sa.refunded));
+      if(!validDate(sa.saleDate)){ sa.saleDate = validDate(it.purchaseDate) ? it.purchaseDate.slice(0,10) : todayStr; sa.dateRepaired = true; }
+      if(!sa.id) sa.id = "s" + Date.now().toString(36) + Math.random().toString(36).slice(2,8);
+    });
+  });
+  st.expenses.forEach(e=>{ e.amount = num(e.amount); });
+  if(!Array.isArray(st.invoices)) st.invoices = [];
+  st.invoices = st.invoices.filter(x=>x && typeof x==="object");
+  st.invoices.forEach(inv=>{
+    if(!inv.buyer || typeof inv.buyer!=="object") inv.buyer = {};
+    if(!Array.isArray(inv.lineItems)) inv.lineItems = [];
+    if(!["awaiting_payment","paid","cancelled"].includes(inv.status)) inv.status = "awaiting_payment";
+    if(inv.invoiceNumber==null) inv.invoiceNumber = "—";
+  });
+  return st;
+}
+
 function loadState(){
   try{
     const raw = localStorage.getItem(STORAGE_KEY);
     if(raw){
-      const parsed = JSON.parse(raw);
+      let parsed;
+      try{ parsed = JSON.parse(raw); }
+      catch(e){
+        // Unreadable save: keep a copy rather than silently overwriting it.
+        try{ localStorage.setItem(STORAGE_KEY + ".unreadable-" + Date.now(), raw); }catch(_){}
+        window.__stateRecovered = true;
+        throw e;
+      }
+      parsed = normalizeState(parsed);
       // Migration for people upgrading from before expenses/themes existed.
       if(!Array.isArray(parsed.expenses)) parsed.expenses = [];
       if(!Array.isArray(parsed.expenseRules)) parsed.expenseRules = [];
@@ -69,7 +121,7 @@ function loadState(){
       return parsed;
     }
   }catch(e){ console.warn("Could not read saved data", e); }
-  return { displayCurrency: "USD", items: [], pendingOrders: [], pendingSales: [], expenses: [], expenseRules: [], colorScheme: "violet", emailLastSync: null, emailFilters: { blockPromotions: true, excludedSenders: [] } };
+  return { displayCurrency: "GBP", items: [], pendingOrders: [], pendingSales: [], expenses: [], expenseRules: [], colorScheme: "violet", emailLastSync: null, emailFilters: { blockPromotions: true, excludedSenders: [] } };
 }
 
 // One-time backfill for PKC preorders created before multi-item orders
@@ -238,9 +290,15 @@ function migratePkcOrderToEmail(parsed){
 }
 
 function saveState(){
-  _financeCache = null; _productSalesCache = null;
+  _financeCache = null; _productSalesCache = null; _monthCache = null;
   try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
-  catch(e){ console.warn("Could not save data", e); }
+  catch(e){
+    console.warn("Could not save data", e);
+    // Usually storage is full (large images). Say so, rather than losing changes silently.
+    if(!saveState._warned && typeof showToast==="function"){ saveState._warned = true; setTimeout(()=>showToast("Couldn't save your latest changes — storage is full. Remove some item photos, then try again.", "close"), 0); }
+    return;
+  }
+  saveState._warned = false;
 }
 
 let state = loadState();
@@ -301,11 +359,19 @@ let ui = { tab: "dashboard", period: "Month", stockFilter: "In Stock", stockCate
 
 function uid(){ return Math.random().toString(36).slice(2) + Date.now().toString(36); }
 
+// One formatter per currency, reused (building one per call is slow on big lists).
+const _moneyFmt = {};
 function fmtMoney(value){
-  try{ return new Intl.NumberFormat(undefined, {style:"currency", currency: state.displayCurrency || "USD", maximumFractionDigits:2}).format(value || 0); }
-  catch(e){ return (state.displayCurrency||"USD") + " " + (value||0).toFixed(2); }
+  const n = Number(value);
+  if(value!=null && value!=="" && !isFinite(n)) return "—";
+  const cur = state.displayCurrency || "GBP";
+  try{
+    // Let the currency decide its decimals (JPY has none, GBP has two).
+    if(!_moneyFmt[cur]) _moneyFmt[cur] = new Intl.NumberFormat(undefined, {style:"currency", currency: cur});
+    return _moneyFmt[cur].format(n || 0);
+  }catch(e){ return cur + " " + (n||0).toFixed(2); }
 }
-function fmtPct(v){ return v.toFixed(1) + "%"; }
+function fmtPct(v){ const n = Number(v); return isFinite(n) ? n.toFixed(1) + "%" : "—"; }
 // Uses local date components directly rather than new Date().toISOString()
 // — converting to UTC before taking the date portion silently shifts the
 // date by a day for anyone in a timezone ahead of UTC (confirmed real
@@ -655,8 +721,9 @@ function paletteResults(q){
   if(q){
     const seen = new Set();
     state.items.filter(i=>!i.isCancelled && (i.name.toLowerCase().includes(q) || categoryLabel(i).toLowerCase().includes(q) || (i.sku||"").toLowerCase().includes(q)))
-      .slice(0, 40).forEach(i=>{ const k = productKey(i.name); if(seen.has(k) || seen.size>=8) return; seen.add(k);
-        out.push({ kind: "Item", label: i.name, hint: `${categoryLabel(i)} · ${Math.max(0,qtyRemaining(i))} left`, run: ()=>{ ui.detailItemId = i.id; render(); } }); });
+      .slice(0, 40).forEach(i=>{ const k = groupKeyOf(i); if(seen.has(k) || seen.size>=8) return; seen.add(k);
+        const left = state.items.filter(x=>!x.isPreorder && groupKeyOf(x)===k).reduce((t,x)=>t+Math.max(0,qtyRemaining(x)),0);
+        out.push({ kind: "Item", label: i.name, hint: `${categoryLabel(i)} · ${left} left`, run: ()=>{ ui.detailItemId = i.id; render(); } }); });
   }
   return out.slice(0, 14);
 }
@@ -699,7 +766,7 @@ function greetingWord(){
 }
 
 function renderView(){
-  _financeCache = null; _productSalesCache = null;
+  _financeCache = null; _productSalesCache = null; _monthCache = null;
   const view = document.getElementById("view");
   if(!view) return;
   const existingTooltip = document.getElementById("chartTooltip");
@@ -813,7 +880,7 @@ function dashboardHTML(){
   const activeStock = liveItems.reduce((s,i)=>s+qtyRemaining(i),0);
 
   const groups = {};
-  state.items.filter(i=>qtySold(i)>0).forEach(i=>{ const k = productKey(i.name); (groups[k] = groups[k]||[]).push(i); });
+  state.items.filter(i=>qtySold(i)>0).forEach(i=>{ const k = groupKeyOf(i); (groups[k] = groups[k]||[]).push(i); });
   const topItems = Object.entries(groups).map(([k, group])=>{
     const name = group[0].name;
     const p = group.reduce((s,i)=>s+profit(i),0);
@@ -901,13 +968,15 @@ function dashAlerts(){
   if(overdue) out.push({ level: "danger", icon: "globe", text: `${overdue} import${overdue===1?" is":"s are"} overdue`, go: "imports" });
   const neg = state.items.filter(i=>!i.isPreorder && qtyRemaining(i)<0).length;
   if(neg) out.push({ level: "danger", icon: "warning", text: `${neg} item${neg===1?" has":"s have"} more sold than bought — check the quantities`, go: "stock" });
+  const held = state.pendingOrders.filter(p=>p.holdWarning && p.status!=="cancelled" && p.status!=="delivered").length;
+  if(held) out.push({ level: "danger", icon: "warning", text: `${held} Amazon order${held===1?"":"s"} flagged — account-hold email couldn't be verified`, go: "orders" });
   const today = todayISO();
   const due = state.pendingOrders.filter(p=>p.status!=="delivered" && p.status!=="cancelled" && p.expectedDelivery && String(p.expectedDelivery).slice(0,10)===today).length;
   if(due) out.push({ level: "info", icon: "mail", text: `${due} deliver${due===1?"y":"ies"} expected today`, go: "orders" });
   if(window.RestockTax){
     try{
       const v = RestockTax.vatCheck(allSalesForVat(), today, RestockTax.yearConfig(RestockTax.taxYearOf(today), taxSettings().overrides, taxRegion()).vatThreshold);
-      if(v.level!=="ok") out.push({ level: v.level==="warn"?"warn":"danger", icon: "percent", text: `Turnover is ${(v.percent*100).toFixed(0)}% of the VAT threshold`, go: "tax" });
+      if(v.level!=="ok" && v.level!=="unknown") out.push({ level: v.level==="warn"?"warn":"danger", icon: "percent", text: `Turnover is ${(v.percent*100).toFixed(0)}% of the VAT threshold`, go: "tax" });
     }catch(e){}
   }
   return out;
@@ -1022,25 +1091,28 @@ function profitOnDate(iso){
   });
   return p;
 }
-function profitInMonth(year, month){
-  let p = 0;
-  state.items.forEach(item=>{
-    item.sales.forEach(s=>{
-      const d = new Date(s.saleDate);
-      if(d.getFullYear()===year && d.getMonth()===month) p += saleNet(s) - s.quantitySold*item.purchasePricePerUnit;
-    });
-  });
-  return p;
+// Per-month totals built in one pass over all sales/expenses and reused until
+// the next save/render (Analytics asks for up to 24 months at a time). Dates
+// are compared as text ("2026-06"), so no time-zone shift can move a sale
+// into the wrong month.
+var _monthCache = null;
+function monthTotals(){
+  if(_monthCache) return _monthCache;
+  const m = { profit: {}, revenue: {}, expenses: {} };
+  state.items.forEach(item=>(item.sales||[]).forEach(s=>{
+    const k = String(s.saleDate||"").slice(0,7); if(k.length!==7) return;
+    m.profit[k] = (m.profit[k]||0) + saleNet(s) - s.quantitySold*item.purchasePricePerUnit;
+    m.revenue[k] = (m.revenue[k]||0) + saleRevenue(s);
+  }));
+  (state.expenses||[]).forEach(e=>{ const k = String(e.date||"").slice(0,7); if(k.length===7) m.expenses[k] = (m.expenses[k]||0) + (Number(e.amount)||0); });
+  return _monthCache = m;
 }
+const monthKey = (y, m) => y + "-" + String(m+1).padStart(2,"0");
+function profitInMonth(year, month){ return monthTotals().profit[monthKey(year, month)] || 0; }
 function expensesOnDate(iso){
   return (state.expenses||[]).filter(e=>e.date===iso).reduce((s,e)=>s+(e.amount||0),0);
 }
-function expensesInMonth(year, month){
-  return (state.expenses||[]).filter(e=>{
-    const d = new Date(e.date);
-    return d.getFullYear()===year && d.getMonth()===month;
-  }).reduce((s,e)=>s+(e.amount||0),0);
-}
+function expensesInMonth(year, month){ return monthTotals().expenses[monthKey(year, month)] || 0; }
 
 // Matches the chart to whichever period is selected up top, the same way
 // the stat cards do — "Day" only has one real data point (sales only
@@ -1492,7 +1564,7 @@ function shareStats(period){
       (i.sales||[]).forEach(s=>{ if(!inR(s.saleDate, rg)) return;
         const rev = saleRevenue(s), c = s.quantitySold*i.purchasePricePerUnit;
         revenue += rev; cost += c; fees += (s.fees||0); units += s.quantitySold; sales++;
-        const k = productKey(i.name); const b = byProduct[k] || (byProduct[k] = { name: i.name, units: 0, profit: 0 });
+        const k = groupKeyOf(i); const b = byProduct[k] || (byProduct[k] = { name: i.name, units: 0, profit: 0 });
         b.units += s.quantitySold; b.profit += rev-(s.fees||0)-c; });
       if(!preorderSpendPending(i) && !i.isCancelled && inR(i.purchaseDate, rg)) spent += totalCost(i);
     });
@@ -1773,11 +1845,7 @@ function monthlyProfitRows(n){
   for(let i=0;i<n;i++){
     const d = new Date(today.getFullYear(), today.getMonth()-i, 1);
     const y = d.getFullYear(), m = d.getMonth();
-    let rev = 0;
-    state.items.forEach(it=>it.sales.forEach(sl=>{
-      const sd = new Date(sl.saleDate);
-      if(sd.getFullYear()===y && sd.getMonth()===m) rev += saleRevenue(sl);
-    }));
+    const rev = monthTotals().revenue[monthKey(y, m)] || 0;
     const exp = expensesInMonth(y, m);
     const net = profitInMonth(y, m) - exp;
     rows.push({ label: d.toLocaleDateString("en-GB",{month:"short",year:"numeric"}), revenue: rev, expenses: exp, profit: net });
@@ -2414,37 +2482,18 @@ function savePurchase(){
   const retailer = f.retailer.trim();
   const quantity = f.quantity;
   const price = parseFloat(f.price)||0;
-  // Consolidates with an existing matching stock item instead of always
-  // creating a new one — same matching logic the email-sync path already
-  // uses (exact normalized name, not fuzzy, deliberately not restricted
-  // to the same retailer — buying the same product from a different
-  // retailer, like Asda then Sainsbury's, is still the same product and
-  // should consolidate the same way), with no exclusion for items that
-  // are currently sold out, since restocking something that already
-  // sold through completely is exactly the case this needs to handle. A
-  // manually-added preorder still always gets its own entry, same as
-  // before, since a preorder isn't real stock yet.
-  const existingStock = !f.isPreorder ? state.items.find(i=>
-    !i.isPreorder && normalizeForMatch(i.name)===normalizeForMatch(name)
-  ) : null;
-  if(existingStock){
-    const oldQty = existingStock.quantityPurchased;
-    const oldPrice = existingStock.purchasePricePerUnit;
-    const combinedQty = oldQty + quantity;
-    existingStock.quantityPurchased = combinedQty;
-    existingStock.purchasePricePerUnit = combinedQty>0 ? ((oldQty*oldPrice)+(quantity*price))/combinedQty : price;
-    if(f.image && !existingStock.image) existingStock.image = f.image;
-    saveState();
-    saveManualPurchaseTaxRecord(name, retailer, f.date, quantity, price);
-    showToast(`Added ${quantity} more to existing stock (now ${combinedQty} total)`);
-    addFormState = freshAddForm();
-    setTab("stock");
-    return;
-  }
+  // Buying a product you already have adds a NEW batch under the same name
+  // and category, rather than averaging into the old one: each batch keeps
+  // its own date, retailer and price, so cash-basis tax lands in the right
+  // year and an order cancellation can't cancel stock you already owned.
+  // Batches of one product are shown together in Stock and sold oldest-first.
+  // Same name in a different category is treated as a different product.
+  const sameProduct = !f.isPreorder ? state.items.find(i=>!i.isPreorder && !i.isCancelled && productKey(i.name)===productKey(name) && (i.category||"Other")===(effCat||"Other")) : null;
+  const addedToExisting = !!sameProduct;
   const item = {
     id: uid(),
-    name,
-    category: effCat, subcategory: cat.subcategory || "",
+    name: sameProduct ? sameProduct.name : name,
+    category: sameProduct ? sameProduct.category : effCat, subcategory: sameProduct ? (sameProduct.subcategory||"") : (cat.subcategory || ""),
     quantityPurchased: quantity,
     purchasePricePerUnit: price,
     retailer,
@@ -2462,7 +2511,10 @@ function savePurchase(){
   state.items.unshift(item);
   saveState();
   saveManualPurchaseTaxRecord(name, retailer, f.date, quantity, price);
-  showToast(f.isPreorder ? "Added to preorders" : "Added to stock");
+  if(addedToExisting){
+    const left = state.items.filter(i=>!i.isPreorder && groupKeyOf(i)===groupKeyOf(item)).reduce((t,i)=>t+Math.max(0,qtyRemaining(i)),0);
+    showToast(`Added ${quantity} more as a new batch (now ${left} in stock)`);
+  } else showToast(f.isPreorder ? "Added to preorders" : "Added to stock");
   addFormState = freshAddForm();
   if(f.isPreorder){ ordersUI.subTab = retailer==="Pokemon Center" ? "pkc" : "preorders"; setTab("orders"); }
   else setTab("stock");
@@ -2502,8 +2554,8 @@ function stockListHTML(){
         <button class="${ui.stockFilter==='Sold Out'?'active':''}" data-filter="Sold Out">Sold Out</button>
       </div>
       <select id="stockCategoryFilterSelect" style="width:auto;padding:9px 30px 9px 13px;border:1px solid var(--border);background:var(--card);border-radius:var(--radius-sm);color:var(--text);">
-        <option ${ui.stockCategoryFilter==="All"?"selected":""}>All</option>
-        ${allCategories().map(c=>`<option value="${escapeAttr(c)}" ${ui.stockCategoryFilter===c?"selected":""}>${escapeHTML(c)}</option>${subcategoriesFor(c).map(sc=>`<option value="${escapeAttr(c+"::"+sc)}" ${ui.stockCategoryFilter===c+"::"+sc?"selected":""}>&nbsp;&nbsp;› ${escapeHTML(sc)}</option>`).join("")}`).join("")}
+        <option value="All" ${ui.stockCategoryFilter==="All"?"selected":""}>All</option>
+        ${allCategories().map(c=>{ const cv = catFilterValue(c); return `<option value="${escapeAttr(cv)}" ${ui.stockCategoryFilter===cv?"selected":""}>${escapeHTML(c)}</option>${subcategoriesFor(c).map(sc=>{ const sv = catFilterValue(c, sc); return `<option value="${escapeAttr(sv)}" ${ui.stockCategoryFilter===sv?"selected":""}>&nbsp;&nbsp;› ${escapeHTML(sc)}</option>`; }).join("")}`; }).join("")}
       </select>
       <div class="search-bar">
         ${ICONS.search}
@@ -2532,6 +2584,23 @@ function marketSettings(){
   return m;
 }
 function productKey(name){ return window.RestockMatcher ? RestockMatcher.groupKey(name) : String(name||"").toLowerCase().trim(); }
+// Stock is grouped by name AND category, so a "Charizard" card and a
+// "Charizard" plush never fold into one product.
+const GROUP_SEP = "\u0001";
+function groupKeyOf(item){ return productKey(item.name) + GROUP_SEP + (item.category||"Other"); }
+function nameKeyOfGroup(k){ return String(k).split(GROUP_SEP)[0]; }
+// Category filter values are encoded, so names with "::" or "|" can't clash.
+function catFilterValue(cat, sub){ return sub==null ? "c|"+encodeURIComponent(cat) : "s|"+encodeURIComponent(cat)+"|"+encodeURIComponent(sub); }
+function parseCatFilter(v){
+  if(!v || v==="All") return null;
+  const p = String(v).split("|");
+  try{
+    if(p[0]==="c" && p.length===2) return { cat: decodeURIComponent(p[1]), sub: null };
+    if(p[0]==="s" && p.length===3) return { cat: decodeURIComponent(p[1]), sub: decodeURIComponent(p[2]) };
+  }catch(e){}
+  const [c, sc] = String(v).split("::");   // filter saved by an older version
+  return { cat: c, sub: sc==null ? null : sc };
+}
 // Sales of every batch of the same product, newest first, as price per unit.
 // Built for all products in one pass and reused until the next save/render.
 var _productSalesCache = null;
@@ -2539,14 +2608,14 @@ function productSales(item){
   if(!_productSalesCache){
     _productSalesCache = new Map();
     state.items.forEach(it=>{
-      const k = productKey(it.name);
+      const k = groupKeyOf(it);
       if(!_productSalesCache.has(k)) _productSalesCache.set(k, []);
       const arr = _productSalesCache.get(k);
       (it.sales||[]).forEach(s=>{ if(s.quantitySold>0 && saleRevenue(s)>0) arr.push({ date: s.saleDate, qty: s.quantitySold, unit: saleRevenue(s)/s.quantitySold, platform: s.platform||"" }); });
     });
     _productSalesCache.forEach(arr=>arr.sort((a,b)=>String(b.date||"").localeCompare(String(a.date||""))));
   }
-  return _productSalesCache.get(productKey(item.name)) || [];
+  return _productSalesCache.get(groupKeyOf(item)) || [];
 }
 // Average of the last N sales (weighted by quantity). Sales older than the
 // age limit are only used if there's nothing newer, and are flagged stale.
@@ -2676,14 +2745,21 @@ function openMarketSettingsModal(){
 function canonicalName(name){
   const n = String(name||"").trim();
   const map = state.nameAliases || {};
-  let target = map[productKey(n)], hops = 0;
-  while(target && map[productKey(target)] && productKey(map[productKey(target)])!==productKey(target) && hops++<5) target = map[productKey(target)];
+  // Follow merge chains (A→B→C) to the end; stop on any loop.
+  let target = map[productKey(n)];
+  const seen = new Set([productKey(n)]);
+  while(target && !seen.has(productKey(target)) && seen.size < 50){
+    seen.add(productKey(target));
+    const next = map[productKey(target)];
+    if(!next || seen.has(productKey(next))) break;
+    target = next;
+  }
   return target || n;
 }
 function productGroups(){
   const map = new Map();
   state.items.filter(i=>!i.isPreorder).forEach(i=>{
-    const k = productKey(i.name);
+    const k = groupKeyOf(i);
     if(!map.has(k)) map.set(k, { key: k, items: [] });
     map.get(k).items.push(i);
   });
@@ -2708,7 +2784,7 @@ function filteredStockGroups(){
   const q = (ui.search||"").toLowerCase();
   return productGroups()
     .filter(g => ui.stockFilter==="In Stock" ? g.left>0 : g.left<=0)
-    .filter(g => { const f = ui.stockCategoryFilter; if(!f || f==="All") return true; const [c, sc] = f.split("::"); return g.items.some(i=>i.category===c && (!sc || i.subcategory===sc)); })
+    .filter(g => { const f = parseCatFilter(ui.stockCategoryFilter); if(!f) return true; return g.items.some(i=>(i.category||"Other")===f.cat && (f.sub==null || (i.subcategory||"")===f.sub)); })
     .filter(g => !q || g.items.some(i=>i.name.toLowerCase().includes(q)));
 }
 // kept for anything else that wants the flat batch list
@@ -2749,7 +2825,7 @@ function stockResultsHTML(){
         ${multi ? `<span class="batch-tag">${exp.has(g.key)?"▾":"▸"} ${g.items.length} batches${names>1?" · "+names+" names":""}</span>` : ""}
         ${g.items.some(i=>i.notes && i.notes.includes("Auto-added from email sync")) ? `<span class="hint" style="margin:0;color:var(--gold);">needs review</span>` : ""}</div></td>
       <td><span style="color:${style.fg};font-size:12px;font-weight:600;">${escapeHTML(g.category||"Other")}</span>${g.subcategory?`<span class="dim" style="font-size:12px;"> › ${escapeHTML(g.subcategory)}</span>`:""}</td>
-      <td class="mono dim">${g.left}/${g.bought}</td>
+      <td class="mono dim">${g.left}/${g.bought}${g.items.some(i=>qtyRemaining(i)<0) ? ` <span class="status-chip" style="background:var(--red-bg);color:var(--red);" title="More recorded as sold than were bought — check the sales on this product">Oversold</span>` : ""}</td>
       <td class="mono">${fmtMoney(g.cost)}${multi?`<div class="hint" style="margin:0;font-size:11px;">avg ${fmtMoney(g.avgCost)}</div>`:""}</td>
       <td class="mono ${g.market ? (g.market>=g.avgCost?'pos':'neg') : 'dim'}">${g.market ? fmtMoney(g.market) : '—'}</td>
       <td class="mono ${g.sold>0?(g.profit>=0?'pos':'neg'):'dim'}" style="text-align:right;">${g.sold>0 ? (g.profit>=0?'+':'')+fmtMoney(g.profit) : '—'}</td>
@@ -2758,7 +2834,7 @@ function stockResultsHTML(){
       <td></td>
       <td><div class="batch-name">${escapeHTML(i.name)} <span class="dim">· ${escapeHTML(i.retailer||"Unknown retailer")} · ${formatDate(i.purchaseDate)}</span></div></td>
       <td></td>
-      <td class="mono dim">${qtyRemaining(i)}/${i.quantityPurchased}</td>
+      <td class="mono dim">${qtyRemaining(i)}/${i.quantityPurchased}${qtyRemaining(i)<0 ? ` <span class="status-chip" style="background:var(--red-bg);color:var(--red);">Oversold</span>` : ""}</td>
       <td class="mono dim">${fmtMoney(totalCost(i))}<div class="hint" style="margin:0;font-size:11px;">${fmtMoney(i.purchasePricePerUnit)} each</div></td>
       <td></td>
       <td class="mono dim" style="text-align:right;">${qtySold(i)>0 ? (profit(i)>=0?'+':'')+fmtMoney(profit(i)) : '—'}</td>
@@ -2831,7 +2907,7 @@ function openMergeModal(keys){
             <label class="merge-opt"><input type="radio" name="mergeName" value="__custom"> <span>Something else:</span> <input type="text" id="mergeCustom" placeholder="Type a name"></label>
           </div>
         </div>
-        <div class="hint" style="margin:-4px 0 14px;">The category comes from the product whose name you keep. Future stock arriving under any of the old names joins this product automatically.</div>
+        <div class="hint" style="margin:-4px 0 14px;">The category and subcategory come from the product whose name you keep (if it has no subcategory, the first one set among the others is used). Future stock arriving under any of the old names joins this product automatically. You can undo merges one at a time.</div>
         <button class="btn-primary block" id="mergeConfirm">Merge</button>
       </div>
     </div></div>`;
@@ -2852,33 +2928,47 @@ function openMergeModal(keys){
 // remembers the old names. Fully undoable.
 function mergeProducts(keys, newName){
   newName = String(newName||"").trim();
+  keys = Array.from(new Set((keys||[]).filter(Boolean)));
+  if(keys.length<2 || !newName) return null;
   const newKey = productKey(newName);
-  const items = state.items.filter(i=>keys.includes(productKey(i.name)));
+  // Keys are group keys (name + category); plain name keys from older code still work.
+  const inSel = i => keys.includes(groupKeyOf(i)) || keys.includes(productKey(i.name));
+  const items = state.items.filter(i=>!i.isPreorder && inSel(i));
   if(!items.length) return null;
   const donor = items.find(i=>i.name===newName) || items.find(i=>productKey(i.name)===newKey) || items[items.length-1];
-  const cat = donor.category, sub = donor.subcategory || "";
+  const cat = donor.category || "Other";
+  const sub = donor.subcategory || (items.find(i=>(i.category||"Other")===cat && i.subcategory) || {}).subcategory || "";
+  const nameKeys = Array.from(new Set(keys.map(nameKeyOfGroup)));
   if(!state.nameAliases || typeof state.nameAliases!=="object") state.nameAliases = {};
   const log = { at: new Date().toISOString(), newName, count: keys.length, items: [], aliasesAdded: [], aliasesBefore: {}, matchAliasesBefore: {} };
   items.forEach(i=>{ log.items.push({ id: i.id, name: i.name, category: i.category, subcategory: i.subcategory||"" }); i.name = newName; i.category = cat; i.subcategory = sub; });
-  keys.concat(items.map(i=>productKey(log.items.find(x=>x.id===i.id).name))).forEach(k=>{
+  nameKeys.concat(items.map(i=>productKey(log.items.find(x=>x.id===i.id).name))).forEach(k=>{
     if(k===newKey || log.aliasesAdded.includes(k)) return;
     log.aliasesBefore[k] = state.nameAliases[k];
     state.nameAliases[k] = newName; log.aliasesAdded.push(k);
   });
   // listing titles learned for any of the old products now point at the merged one
   const ma = state.matchAliases || {};
-  Object.keys(ma).forEach(t=>{ if(keys.includes(ma[t].key)){ log.matchAliasesBefore[t] = Object.assign({}, ma[t]); ma[t] = Object.assign({}, ma[t], { key: newKey, name: newName }); } });
+  Object.keys(ma).forEach(t=>{ if(ma[t] && nameKeys.includes(ma[t].key)){ log.matchAliasesBefore[t] = Object.assign({}, ma[t]); ma[t] = Object.assign({}, ma[t], { key: newKey, name: newName }); } });
   rememberCategory(cat, sub);
   state.lastMerge = log;
+  if(!Array.isArray(state.mergeHistory)) state.mergeHistory = [];
+  state.mergeHistory.push(log);
+  if(state.mergeHistory.length>30) state.mergeHistory = state.mergeHistory.slice(-30);
   return log;
 }
+// Undoes the most recent merge that hasn't been undone; repeat to go further back.
 function undoLastMerge(){
-  const lm = state.lastMerge;
-  if(!lm || lm.undone) return false;
+  const hist = Array.isArray(state.mergeHistory) ? state.mergeHistory : [];
+  const lm = hist.slice().reverse().find(m=>!m.undone) || (state.lastMerge && !state.lastMerge.undone ? state.lastMerge : null);
+  if(!lm) return false;
   lm.items.forEach(x=>{ const i = state.items.find(it=>it.id===x.id); if(i){ i.name = x.name; i.category = x.category; i.subcategory = x.subcategory; } });
   lm.aliasesAdded.forEach(k=>{ if(lm.aliasesBefore[k]===undefined) delete state.nameAliases[k]; else state.nameAliases[k] = lm.aliasesBefore[k]; });
   Object.keys(lm.matchAliasesBefore||{}).forEach(t=>{ if(state.matchAliases) state.matchAliases[t] = lm.matchAliasesBefore[t]; });
   lm.undone = true;
+  if(state.lastMerge && state.lastMerge.at===lm.at) state.lastMerge.undone = true;
+  const prev = hist.slice().reverse().find(m=>!m.undone);
+  state.lastMerge = prev || lm;
   return true;
 }
 
@@ -3025,6 +3115,7 @@ function allOrdersResultsHTML(){
               <td>${statusChip(p.status)}</td>
               <td>
                 <div style="font-weight:600;">${escapeHTML(p.retailer)}</div>
+                ${p.holdWarning ? `<div class="review-note" style="color:var(--red);">⚠ ${escapeHTML(p.holdWarning)} <button class="block-sender-btn" data-clear-hold="${p.id}">Dismiss</button></div>` : ""}
                 ${p.fromEmail ? `<button class="block-sender-btn" data-block="${escapeAttr(p.fromEmail)}">Block this sender</button>` : ""}
               </td>
               <td class="mono dim">${p.orderNumber ? escapeHTML(p.orderNumber) : "—"}</td>
@@ -4155,6 +4246,9 @@ function bindAllOrdersResultEvents(){
   });
   document.querySelectorAll("[data-view]").forEach(btn=>{
     btn.addEventListener("click", (e)=>{ e.stopPropagation(); ui.detailItemId = btn.dataset.view; render(); });
+  });
+  document.querySelectorAll("[data-clear-hold]").forEach(btn=>{
+    btn.addEventListener("click", (e)=>{ e.stopPropagation(); const o = state.pendingOrders.find(x=>x.id===btn.dataset.clearHold); if(o){ delete o.holdWarning; saveState(); renderAllOrdersResults(); } });
   });
   document.querySelectorAll("[data-remove]").forEach(btn=>{
     btn.addEventListener("click", (e)=>{
@@ -6452,7 +6546,8 @@ function financeData(){
   return _financeCache = {
     items: state.items.map(i=>({
       name: i.name, unitCost: Number(i.purchasePricePerUnit)||0, qtyPurchased: Number(i.quantityPurchased)||0,
-      purchaseDate: i.purchaseDate, countsAsBought: !i.isCancelled && !preorderSpendPending(i),
+      // Anything that has been sold was clearly paid for, even if it's flagged as a pending preorder/cancelled.
+      purchaseDate: i.purchaseDate, countsAsBought: (i.sales||[]).length>0 || (!i.isCancelled && !preorderSpendPending(i)),
       inStockQty: i.isPreorder ? 0 : Math.max(0, qtyRemaining(i)),
       sales: (i.sales||[]).map(s=>({ date: s.saleDate, qty: Number(s.quantitySold)||0, price: Number(s.salePricePerUnit)||0, fees: Number(s.fees)||0, refunded: Number(s.refunded)||0 }))
     })),
@@ -6481,8 +6576,9 @@ function taxPosition(key){
   const other = RestockTax.taxableProfit(fin, t.basis==="cash" ? "traditional" : "cash", cfg);
   const inc = taxIncomeFor(key);
   const payeTaxPaid = inc.payeTax==null || inc.payeTax==="" ? null : inc.payeTax;
-  const est = RestockTax.estimate(cfg, { tradingProfit: tp.profit, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid });
-  const estOther = RestockTax.estimate(cfg, { tradingProfit: other.profit, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid });
+  const extra = { claimLossRelief: !!inc.claimLossRelief, voluntaryClass2: !!inc.voluntaryClass2 };
+  const est = RestockTax.estimate(cfg, Object.assign({ tradingProfit: tp.profit, tradingLoss: tp.loss, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid }, extra));
+  const estOther = RestockTax.estimate(cfg, Object.assign({ tradingProfit: other.profit, tradingLoss: other.loss, employmentIncome: inc.employment, otherIncome: inc.other, payeTaxPaid }, extra));
   const partial = end < rg.end;
   return { key, cfg, range: rg, end, partial, fin, tp, other, est, estOther, inc };
 }
@@ -6529,11 +6625,12 @@ function taxHTML(){
     const f = financeFor(s, e);
     return { label: new Date(sy, sm, 6).toLocaleDateString("en-GB",{month:"short",year:"2-digit"}), f, m };
   }).filter(Boolean);
-  const vatCol = { ok: "var(--green)", warn: "var(--gold)", danger: "var(--red)", over: "var(--red)" }[vat.level];
+  const vatCol = { ok: "var(--green)", warn: "var(--gold)", danger: "var(--red)", over: "var(--red)", unknown: "var(--text-mute)" }[vat.level];
   const vatMsg = { ok: "Comfortably under the VAT registration threshold.",
     warn: "Over 75% of the VAT threshold — keep an eye on it.",
     danger: "Over 90% of the VAT threshold. If you go over, you must register within 30 days of the end of that month.",
-    over: "Your rolling 12-month turnover is over the VAT threshold. You must register for VAT — speak to an accountant." }[vat.level];
+    over: "Your rolling 12-month turnover is over the VAT threshold. You must register for VAT — speak to an accountant.",
+    unknown: "The VAT threshold in your tax settings isn't set to a usable figure, so Restock can't compare your turnover against it." }[vat.level];
 
   return `
     ${!gbp ? `<div class="banner-warn">${ICONS.warning} Your display currency is ${escapeHTML(state.displayCurrency)}. UK tax is worked out in pounds, so these figures are only right if your amounts are in GBP.</div>` : ""}
@@ -6555,9 +6652,11 @@ function taxHTML(){
       <div class="tax-hero-main">
         <div class="eyebrow">Recommended to put aside for tax · ${escapeHTML(cfg.label)}${pos.partial?" so far":""} · ${escapeHTML(cfg.regionLabel)} rates</div>
         <div class="tax-big">${fmtMoney(est.total)}</div>
-        <div class="hint" style="margin:6px 0 0;">Estimate, not your actual bill. Worked out on the <strong>${basisName}</strong> from a trading profit of <span class="mono">${fmtMoney(tp.profit)}</span>${tp.useAllowance ? " (using the £"+cfg.tradingAllowance.toLocaleString()+" trading allowance, which beats your actual costs)" : ""}${pos.inc.employment||pos.inc.other ? `, on top of <span class="mono">${fmtMoney(pos.inc.employment+pos.inc.other)}</span> other income` : ""}.</div>
+        <div class="hint" style="margin:6px 0 0;">Estimate, not your actual bill. Worked out on the <strong>${basisName}</strong> from a trading profit of <span class="mono">${fmtMoney(tp.profit)}</span>${tp.useAllowance ? " (using the £"+cfg.tradingAllowance.toLocaleString()+" trading allowance, which beats your actual costs)" : ""}${pos.inc.employment||pos.inc.other ? `, on top of <span class="mono">${fmtMoney(pos.inc.employment+pos.inc.other)}</span> ${pos.inc.employment && pos.inc.other ? "job and other income" : pos.inc.employment ? "job pay" : "other income"}` : ""}.</div>
         ${tp.useAllowance && tp.incomeBelowAllowance && tp.income>0 ? `<div class="hint" style="margin:6px 0 0;color:var(--green);">Sales so far (${fmtMoney(tp.income)}) are within the £${cfg.tradingAllowance.toLocaleString()} trading allowance, so no tax is due on them unless your costs are higher.</div>` : ""}
-        ${tp.loss ? `<div class="hint" style="margin:6px 0 0;color:var(--gold);">Trading loss of ${fmtMoney(tp.loss)} on this basis so far — nothing to put aside yet.</div>` : ""}
+        ${tp.loss ? `<div class="hint" style="margin:6px 0 0;color:var(--gold);">Trading loss of ${fmtMoney(tp.loss)} on this basis so far — nothing to put aside yet.${(pos.inc.employment||pos.inc.other) && !est.lossRelief ? ` You may be able to set this loss against your other income for this year (sideways loss relief) — turn it on in your tax settings below to see the effect.` : ""}${!(pos.inc.employment||pos.inc.other) ? ` It can be carried forward against future profits.` : ""}</div>` : ""}
+        ${est.lossRelief ? `<div class="hint" style="margin:6px 0 0;color:var(--green);">Claiming sideways loss relief: <span class="mono">${fmtMoney(est.lossRelief.used)}</span> of the loss is set against your other income${est.lossReliefSaving ? `, cutting the tax on it by <span class="mono">${fmtMoney(est.lossReliefSaving)}</span>` : " (no tax saving — that income was already covered by your Personal Allowance)"}.${est.lossRelief.carriedForward ? ` <span class="mono">${fmtMoney(est.lossRelief.carriedForward)}</span> is left to carry forward against future profits.` : ""} The loss still counts in full against future profits for Class 4 NI. HMRC only allows this if the business is run commercially, aiming for a profit.</div>` : ""}
+        ${cfg.rejectedOverrides ? `<div class="hint" style="margin:6px 0 0;color:var(--red);">Some of your edited rates didn't make sense (${escapeHTML(cfg.rejectedOverrides.join(", "))}), so the published figures are being used for those.</div>` : ""}
         ${est.refund ? `<div class="hint" style="margin:8px 0 0;color:var(--green);">You've paid <strong>${fmtMoney(est.refund)} more</strong> through PAYE than the tax on everything so far — that should come back to you as a refund when you file (or off a later bill).</div>` : ""}
         ${est.payeKnown && est.payeAdjustment < -0.005 && !est.refund ? `<div class="hint" style="margin:8px 0 0;">Your job took ${fmtMoney(-est.payeAdjustment)} more tax than your job pay needed (common when you leave part-way through the year) — that's already been taken off this figure.</div>` : ""}
         ${(pos.inc.employment>0) && !est.payeKnown ? `<div class="hint" style="margin:8px 0 0;color:var(--gold);">Add the tax already taken from your job (on your P45 or P60) in the settings below — without it, Restock assumes your PAYE was exactly right.</div>` : ""}
@@ -6572,6 +6671,7 @@ function taxHTML(){
         ${est.bandsOnProfit.map(b=>`<div class="tb-row sub"><span>${b.name} rate ${pct(b.rate)} on ${fmtMoney(b.amount)}</span><span class="mono">${fmtMoney(b.tax)}</span></div>`).join("")}`}
         ${est.personalAllowanceLostToTaper ? `<div class="tb-row sub"><span>Personal Allowance reduced by ${fmtMoney(est.personalAllowanceLostToTaper)} (income over £100k)</span><span></span></div>` : ""}
         <div class="tb-row"><span>Class 4 National Insurance</span><span class="mono">${fmtMoney(est.class4.total)}</span></div>
+        ${est.class2 ? `<div class="tb-row"><span>Voluntary Class 2 NI (52 weeks)</span><span class="mono">${fmtMoney(est.class2)}</span></div>` : ""}
         <div class="tb-row sub"><span>6% band / 2% band</span><span class="mono">${fmtMoney(est.class4.main)} / ${fmtMoney(est.class4.additional)}</span></div>
         <div class="tb-row total"><span>${est.refund ? "Estimated refund" : "Total to put aside"}</span><span class="mono ${est.refund?"pos":""}">${fmtMoney(est.refund || est.total)}</span></div>
         <div class="tb-row sub"><span>Effective rate on profit · next £ taxed at</span><span class="mono">${pct(est.effectiveRate)} · ${pct(est.marginalRate)}</span></div>
@@ -6648,6 +6748,10 @@ function taxHTML(){
         <div class="field"><label>Tax already paid through PAYE ${cfg.label}</label><input type="number" step="0.01" id="taxPayeTax" value="${pos.inc.payeTax!=null && pos.inc.payeTax!=="" ? pos.inc.payeTax : ""}" placeholder="0.00"><div class="hint" style="margin:4px 0 0;">"Tax to date" on your P45 or P60. Leave blank if you don't know.</div></div>
         <div class="field"><label>Other taxable income ${cfg.label}</label><input type="number" step="0.01" id="taxOther" value="${pos.inc.other||""}" placeholder="0"></div>
       </div>
+      <div class="chip-row" style="margin:0 0 10px;">
+        <label class="pill-check" title="Set a trading loss against this year's job or other income. Allowed on both the cash and traditional basis from 2024/25."><input type="checkbox" id="taxLossRelief" ${pos.inc.claimLossRelief?"checked":""}> Claim a trading loss against my other income (${cfg.label})</label>
+        ${cfg.class2 ? `<label class="pill-check" title="Only relevant if your profit is under £${cfg.class2.smallProfitsThreshold.toLocaleString()} — it keeps your State Pension record building. Above that, Class 2 is treated as paid for you."><input type="checkbox" id="taxClass2" ${pos.inc.voluntaryClass2?"checked":""}> Pay voluntary Class 2 NI (£${cfg.class2.weekly.toFixed(2)}/week) if profit is under £${cfg.class2.smallProfitsThreshold.toLocaleString()}</label>` : ""}
+      </div>
       <div class="field" style="margin-bottom:8px;"><label>Expense tags that are NOT business costs (left out of profit)</label>
         <div class="chip-row">${EXPENSE_TAGS.map(tag=>`<label class="pill-check"><input type="checkbox" data-tax-excl="${escapeAttr(tag)}" ${t.excludedTags.includes(tag)?"checked":""}> ${escapeHTML(tag)}</label>`).join("")}</div></div>
       <div class="field" style="margin-bottom:8px;"><label>Expense tags that are postage</label>
@@ -6711,10 +6815,14 @@ function attachTaxEvents(){
   setInc("other", document.getElementById("taxOther"));
   const pt = document.getElementById("taxPayeTax");
   if(pt) pt.addEventListener("change", ()=>{ const k = taxUI.year; const cur = Object.assign({ employment:0, other:0 }, t.incomeByYear[k]||{}); cur.payeTax = pt.value==="" ? null : Math.max(0, parseFloat(pt.value)||0); t.incomeByYear[k] = cur; rerender(); });
+  const setFlag = (field, el)=>el && el.addEventListener("change", ()=>{ const k = taxUI.year; const cur = Object.assign({ employment:0, other:0 }, t.incomeByYear[k]||{}); cur[field] = el.checked; t.incomeByYear[k] = cur; rerender(); });
+  setFlag("claimLossRelief", document.getElementById("taxLossRelief"));
+  setFlag("voluntaryClass2", document.getElementById("taxClass2"));
   const cash = document.getElementById("taxCash");
   if(cash) cash.addEventListener("change", ()=>{ t.cashBalance = cash.value==="" ? null : parseFloat(cash.value); rerender(); });
-  document.querySelectorAll("[data-tax-excl]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxExcl; t.excludedTags = t.excludedTags.filter(x=>x!==tag); if(c.checked) t.excludedTags.push(tag); rerender(); }));
-  document.querySelectorAll("[data-tax-post]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxPost; t.postageTags = t.postageTags.filter(x=>x!==tag); if(c.checked) t.postageTags.push(tag); rerender(); }));
+  // A tag is either postage or not-a-business-cost, never both.
+  document.querySelectorAll("[data-tax-excl]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxExcl; t.excludedTags = t.excludedTags.filter(x=>x!==tag); if(c.checked){ t.excludedTags.push(tag); t.postageTags = t.postageTags.filter(x=>x!==tag); } rerender(); }));
+  document.querySelectorAll("[data-tax-post]").forEach(c=>c.addEventListener("change", ()=>{ const tag = c.dataset.taxPost; t.postageTags = t.postageTags.filter(x=>x!==tag); if(c.checked){ t.postageTags.push(tag); t.excludedTags = t.excludedTags.filter(x=>x!==tag); } rerender(); }));
   const rb = document.getElementById("taxRatesBtn");
   if(rb) rb.addEventListener("click", ()=>{ taxUI.showRates = !taxUI.showRates; renderView(); });
   const rs = document.getElementById("rtSave");
@@ -6740,7 +6848,7 @@ function attachTaxEvents(){
     const rows = [];
     f.trail.sales.forEach(s=>rows.push([s.date, "Sale", s.item, s.qty, s.revenue, s.fees, s.cost, ""]));
     f.trail.purchases.forEach(p=>rows.push([p.date, "Stock purchase", p.item, p.qty, "", "", p.cost, ""]));
-    f.trail.expenses.forEach(e=>rows.push([e.date, "Expense", e.tag, "", "", "", e.amount, e.tag]));
+    f.trail.expenses.forEach(e=>rows.push([e.date, e.excluded ? "Expense (not a business cost — left out)" : "Expense", e.tag, "", "", "", e.amount, e.tag]));
     rows.sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
     downloadCSV(`transactions-${pr.start}-to-${pr.end}.csv`, ["Date","Type","Item / tag","Qty","Revenue","Fees","Cost","Expense tag"], rows);
   });
@@ -6789,7 +6897,8 @@ function freshInvoiceDraft(){
 }
 
 function invoiceTotals(draft){
-  const subtotal = draft.lineItems.reduce((s,li)=>s+li.quantity*li.unitPrice,0);
+  const n = v => { const x = parseFloat(v); return isFinite(x) ? x : 0; };
+  const subtotal = (draft.lineItems||[]).reduce((s,li)=>s+(li ? n(li.quantity)*n(li.unitPrice) : 0),0);
   const shipping = parseFloat(draft.shippingCost)||0;
   const vatAmount = draft.vatEnabled ? (subtotal+shipping)*(parseFloat(draft.vatRate)||0)/100 : 0;
   const total = subtotal + shipping + vatAmount;
@@ -7474,18 +7583,36 @@ function applyRecurringExpenses(){
   let added = 0;
   state.recurringExpenses.forEach(rule=>{
     if(rule.active===false || !rule.startDate) return;
-    for(let k=0; k<2000; k++){
+    const start = new Date(String(rule.startDate).slice(0,10)+"T00:00:00");
+    if(isNaN(start)) return;
+    const amount = Number(rule.amount);
+    if(!isFinite(amount) || amount<=0) return;
+    // Never back-fill more than 6 years (HMRC's record-keeping window); a
+    // mistyped start year would otherwise create thousands of expenses.
+    const floor = new Date(); floor.setFullYear(floor.getFullYear()-6);
+    let k0 = 0;
+    if(start < floor){
+      k0 = rule.frequency==="weekly" ? Math.floor((floor - start)/(7*86400000))
+        : (floor.getFullYear()-start.getFullYear())*12 + (floor.getMonth()-start.getMonth());
+      k0 = Math.max(0, k0);
+    }
+    for(let k=k0; k<k0+2000; k++){
       // Recompute each occurrence from the start date (not by stepping a
-      // cursor) so monthly dates don't drift over time.
-      const d = new Date(rule.startDate+"T00:00:00");
-      if(rule.frequency==="weekly") d.setDate(d.getDate()+7*k);
-      else d.setMonth(d.getMonth()+k);
+      // cursor) so monthly dates don't drift. A rule on the 29th–31st lands
+      // on the last day of shorter months instead of spilling into the next.
+      let d;
+      if(rule.frequency==="weekly"){ d = new Date(start); d.setDate(d.getDate()+7*k); }
+      else {
+        const y = start.getFullYear(), m = start.getMonth()+k;
+        const dim = new Date(y, m+1, 0).getDate();
+        d = new Date(y, m, Math.min(start.getDate(), dim));
+      }
       const occ = localISO(d);
       if(occ > todayIso) break;
       const occId = "rec:"+rule.id+":"+occ;
       if(state.deletedExpenseIds && state.deletedExpenseIds[occId]) continue;
       if(!state.expenses.some(e=>e.id===occId)){
-        state.expenses.unshift({ id: occId, amount: rule.amount, date: occ, tag: rule.tag,
+        state.expenses.unshift({ id: occId, amount: amount, date: occ, tag: rule.tag,
           description: rule.description||null, source: "recurring", recurringId: rule.id, fromEmail: null });
         added++;
       }
@@ -7565,7 +7692,12 @@ function renderAddExpenseModal(){
     const amount = parseFloat(f.amount);
     if(isNaN(amount) || amount<=0){ showToast("Enter a valid amount", "close"); return; }
     const tag = f.tag==="Other" && f.customTag.trim() ? f.customTag.trim() : f.tag;
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(f.date||"") || isNaN(new Date(f.date+"T00:00:00"))){ showToast("Enter a valid date", "close"); return; }
     if(f.repeat && f.repeat!=="none"){
+      const sixAgo = new Date(); sixAgo.setFullYear(sixAgo.getFullYear()-6);
+      if(f.date < localISO(sixAgo)){ showToast("A recurring expense can't start more than 6 years ago — check the year", "close"); return; }
+      const nOcc = f.repeat==="weekly" ? Math.floor((Date.now()-new Date(f.date+"T00:00:00"))/(7*86400000))+1 : null;
+      if(nOcc && nOcc > 60 && !confirm(`This will add about ${nOcc} weekly charges going back to ${f.date}. Continue?`)) return;
       // Store a rule and generate its occurrences up to today; no separate
       // one-off is added, since the first occurrence covers the start date.
       state.recurringExpenses.push({
@@ -8035,6 +8167,11 @@ function updateSellTotals(){
 function confirmSale(){
   const item = state.items.find(i=>i.id===sellFormState.itemId);
   const f = sellFormState;
+  if(!item){ closeSellSheet(); return; }
+  const qn = Number(f.quantity);
+  if(!Number.isInteger(qn) || qn<1){ showToast("Enter how many you sold (1 or more)", "close"); return; }
+  if(qn > Math.max(0, qtyRemaining(item))){ showToast(`Only ${Math.max(0, qtyRemaining(item))} left in this batch`, "close"); return; }
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(f.date||"")){ showToast("Enter a valid sale date", "close"); return; }
   const pend = f.pendingSaleId ? state.pendingSales.find(p=>p.id===f.pendingSaleId) : null;
   item.sales.push({
     id: uid(),
@@ -9093,7 +9230,7 @@ function ebayLearnFromMatch(pending, item){
   if(!pending || !item) return;
   if(pending.productNameHint && window.RestockMatcher){
     if(!state.matchAliases || typeof state.matchAliases!=="object") state.matchAliases = {};
-    RestockMatcher.learn(state.matchAliases, pending.productNameHint, item.name);
+    RestockMatcher.learn(state.matchAliases, pending.productNameHint, item.name, item.category||"Other");
   }
   if(pending.sku && !item.sku) item.sku = pending.sku;
   if(pending.itemNumber){
@@ -9105,7 +9242,7 @@ function ebayLearnFromMatch(pending, item){
    Every decision is logged in state.matchHistory so it can be reviewed and undone. */
 function matcherItems(){
   return state.items.filter(i=>!i.isPreorder && !i.isCancelled).map(i=>({
-    id: i.id, name: i.name, sku: i.sku||null, ebayItemIds: i.ebayItemIds||[],
+    id: i.id, name: i.name, category: i.category||"Other", sku: i.sku||null, ebayItemIds: i.ebayItemIds||[],
     available: Math.max(0, qtyRemaining(i)), purchaseDate: i.purchaseDate||""
   }));
 }
@@ -9118,7 +9255,8 @@ function pushMatchHistory(e){
 }
 function runMatcherFor(p, index){
   if(!window.RestockMatcher) return null;
-  return RestockMatcher.match({ title: p.productNameHint||"", truncated: p.titleTruncated, sku: p.sku, itemNumber: p.itemNumber, quantity: p.quantitySold||1 },
+  const amt = p.netAmount!=null ? p.netAmount : p.grossAmount;
+  return RestockMatcher.match({ title: p.productNameHint||"", truncated: p.titleTruncated, sku: p.sku, itemNumber: p.itemNumber, quantity: p.quantitySold==null ? 1 : p.quantitySold, amount: amt==null ? null : amt },
     index ? null : matcherItems(), { aliases: state.matchAliases||{}, index: index||undefined });
 }
 function summarizeMatch(r){
@@ -9165,6 +9303,7 @@ function autoMatchPendingSales(){
   // picture; only then annotate what's left, so suggestions show live stock.
   while(again && guard++ < 5){ again = false; const before = n; n += autoMatchPass(true); if(n>before) again = true; }
   autoMatchPass(false);
+  applyPendingRefunds();
   return n;
 }
 function autoMatchPass(recordOnly){
@@ -9238,13 +9377,34 @@ function undoMatch(hid){
 }
 // eBay cancellation / refund for one of YOUR sales. Emails about orders you
 // bought on eBay carry order numbers that match none of your sales, so they do nothing.
-function reverseEbayOrder(oid, kind, amount){
+// Refund emails that arrived before their sale was recorded are held in the
+// ledger; once a sale for that order exists, the refund is applied.
+function applyPendingRefunds(){
+  const L = ledger(); let n = 0;
+  Object.keys(L).filter(k=>k.startsWith("pendingRefund:")).forEach(k=>{
+    const rec = L[k] && typeof L[k]==="object" ? L[k] : {};
+    const oid = rec.oid || k.split(":")[1];
+    const has = state.items.some(it=>(it.sales||[]).some(s=>s.ebayOrderId===oid));
+    if(!has) return;
+    delete L[k];
+    if(reverseEbayOrder(oid, "refund", rec.amount!=null ? rec.amount : null, rec.msgId||null)==="refunded") n++;
+  });
+  return n;
+}
+function reverseEbayOrder(oid, kind, amount, msgId){
   if(!oid) return "none";
   const L = ledger();
   const sales = [];
   state.items.forEach(it=>it.sales.forEach(s=>{ if(s.ebayOrderId===oid) sales.push({ it, s }); }));
   const pend = state.pendingSales.filter(p=>p.ebayOrderId===oid || p.saleOrderNumber===oid);
-  if(!sales.length && !pend.length) return "none";
+  if(!sales.length && !pend.length){
+    // The cancellation arrived before (or without) the sale email. Remember it,
+    // so the sale is never queued later for an order that no longer exists.
+    if(kind==="cancel"){ if(L["cancel:"+oid]) return "skip"; L["cancel:"+oid] = true; return "cancel-noted"; }
+    // Likewise keep a refund until its sale is recorded.
+    if(kind==="refund"){ const k = "pendingRefund:"+oid+":"+(amount!=null?amount:"full")+(msgId?":msg:"+msgId:""); if(!L[k]) L[k] = { oid, amount, msgId: msgId||null, at:new Date().toISOString() }; return "refund-noted"; }
+    return "none";
+  }
   if(kind==="cancel"){
     if(L["cancel:"+oid]) return "skip";
     L["cancel:"+oid] = true;
@@ -9261,9 +9421,15 @@ function reverseEbayOrder(oid, kind, amount){
   }
   if(kind==="refund"){
     if(!sales.length) return "none";
-    const rk = "refund:"+oid+":"+(amount!=null ? amount : "full");
+    // Two separate refunds of the same amount are both real; the email's
+    // message id tells them apart. A key saved by an older version (no id)
+    // is adopted by the first email that matches it, so nothing doubles.
+    const legacy = "refund:"+oid+":"+(amount!=null ? amount : "full");
+    const rk = msgId ? legacy+":msg:"+msgId : legacy;
     if(L[rk]) return "skip";
+    if(msgId && L[legacy]===true){ L[legacy] = msgId; L[rk] = true; return "skip"; }
     L[rk] = true;
+    if(msgId && !L[legacy]) L[legacy] = msgId;
     const gross = sales.reduce((t,{s})=>t + s.salePricePerUnit*s.quantitySold - (s.refunded||0), 0);
     const amt = Math.min(gross, amount!=null ? amount : gross);   // refunded postage isn't sale revenue
     let left = amt;
@@ -9324,6 +9490,7 @@ function dedupePendingSales(){
 
 /* ---- eBay CSV (Seller Hub > Orders > Download report) ---- */
 function parseCSVText(text){
+  text = String(text||"").replace(/^\uFEFF/, "");
   const rows = []; let row = [], cur = "", q = false;
   for(let i=0;i<text.length;i++){
     const c = text[i];
@@ -9335,7 +9502,7 @@ function parseCSVText(text){
     else cur+=c;
   }
   if(cur!==""||row.length){ row.push(cur); rows.push(row); }
-  return rows.filter(r=>r.some(c=>c.trim()!==""));
+  return rows.filter(r=>r.some(c=>c.trim()!=="")).map(r=>r.map(c=>c.replace(/^'(?=[=+\-@])/, "")));
 }
 function parseEbayDate(s){
   s = (s||"").trim(); if(!s) return null;
@@ -9504,12 +9671,16 @@ function mergeSyncResults(results){
   // order always moves forward through its life (confirmed -> shipped ->
   // delivered/cancelled). A full re-scan used to be able to apply a
   // cancellation before the confirmation it belonged to.
-  results = (results||[]).slice().sort((a,b)=> new Date(a.date||0) - new Date(b.date||0));
+  // Emails with no readable date go last (not 1970), and when two emails share a
+  // timestamp the sale is applied before its cancellation/refund.
+  const tOf = r => { const t = r && r.date ? new Date(r.date).getTime() : NaN; return isFinite(t) ? t : Infinity; };
+  const rank = r => r && r.status==="ebay_reversal" ? 1 : 0;
+  results = (results||[]).filter(Boolean).slice().sort((a,b)=> (tOf(a)-tOf(b)) || (rank(a)-rank(b)) || 0);
   results.forEach(r=>{
     if(r.status==="sold"){
       const L = ledger();
       const oid = r.ebayOrderId || r.saleOrderNumber || null;
-      const saleKey = oid ? "sale:order:"+oid : "sale:"+(r.fromEmail||"")+"|"+r.date+"|"+(r.netAmount||r.grossAmount||0);
+      const saleKey = oid ? "sale:order:"+oid : r.messageId ? "sale:msg:"+r.messageId : "sale:"+(r.fromEmail||"")+"|"+r.date+"|"+(r.netAmount||r.grossAmount||0);
       // Already recorded, already dismissed, or already waiting? Never queue it again.
       if(oid && ((L["order:"+oid] && L["order:"+oid]!=="undone") || L["cancel:"+oid] || Object.keys(L).some(k=>k.startsWith("ebay:"+oid+":")))) return;
       if(L["seen:"+saleKey]) return;
@@ -9518,7 +9689,7 @@ function mergeSyncResults(results){
         id: uid(), matchKey: saleKey, platform: r.platform,
         netAmount: r.netAmount!=null ? r.netAmount : r.grossAmount,
         grossAmount: r.grossAmount, fromEmail: r.fromEmail||null,
-        saleDate: (r.soldDate || r.date || new Date().toISOString()).slice(0,10),
+        saleDate: (()=>{ const d = r.soldDate || r.date; const t = d ? new Date(d) : null; return t && !isNaN(t) ? localISO(t) : todayISO(); })(),
         quantitySold: r.quantitySold || null,
         saleOrderNumber: r.saleOrderNumber || null, ebayOrderId: r.ebayOrderId || null,
         buyer: r.buyer || null, itemNumber: r.itemId || null,
@@ -9529,7 +9700,7 @@ function mergeSyncResults(results){
     }
 
     if(r.status==="ebay_reversal"){
-      const res = reverseEbayOrder(r.ebayOrderId, r.kind, r.refundAmount!=null ? r.refundAmount : null);
+      const res = reverseEbayOrder(r.ebayOrderId, r.kind, r.refundAmount!=null ? r.refundAmount : null, r.messageId||null);
       if(res==="cancelled" || res==="refunded") salesReversed++;
       return;
     }
@@ -9575,15 +9746,21 @@ function mergeSyncResults(results){
           p.retailer && /amazon/i.test(p.retailer) &&
           p.status!=="delivered" && p.status!=="cancelled"
         );
-        affected.forEach(p=>{
-          p.status = "cancelled";
-          p.cancelReason = "Amazon account suspended/on hold — Amazon automatically cancels pending orders when this happens.";
-          if(p.addedToStockId){
-            const linkedItem = state.items.find(i=>i.id===p.addedToStockId);
-            if(linkedItem) linkedItem.isCancelled = true;
-          }
-        });
-        cancelledCount += affected.length;
+        if(r.senderVerified){
+          affected.forEach(p=>{
+            p.status = "cancelled";
+            p.cancelReason = "Amazon account suspended/on hold — Amazon automatically cancels pending orders when this happens.";
+            if(p.addedToStockId){
+              const linkedItem = state.items.find(i=>i.id===p.addedToStockId);
+              if(linkedItem) linkedItem.isCancelled = true;
+            }
+          });
+          cancelledCount += affected.length;
+        } else {
+          // Couldn't confirm the email really came from Amazon (phishing
+          // emails copy this exact wording) — flag the orders, don't cancel them.
+          affected.forEach(p=>{ p.holdWarning = "An email said your Amazon account is on hold. Check Amazon before treating this order as cancelled — it couldn't be verified as genuinely from Amazon."; });
+        }
       }
       return;
 
@@ -10430,30 +10607,17 @@ function applyPostageDeltaToDeliveredStock(order, delta){
 
 function addOrderLineToStock(order, line){
   line = Object.assign({}, line, { name: canonicalName(line.name) });
-  const normalizedName = normalizeForMatch(line.name);
   // Unit cost = the line's own price plus its share of any postage added
   // to the order, so Stock reflects what the items truly cost.
   const lineQty = line.quantity || 1;
   const unitCost = (line.price || 0) + orderLinePostageShare(order, line) / lineQty;
-  const existingStock = state.items.find(i=>
-    !i.isPreorder && normalizeForMatch(i.name)===normalizedName
-  );
-  if(existingStock){
-    const oldQty = existingStock.quantityPurchased;
-    const oldPrice = existingStock.purchasePricePerUnit;
-    const newQty = lineQty;
-    const newPrice = unitCost;
-    const combinedQty = oldQty + newQty;
-    existingStock.quantityPurchased = combinedQty;
-    // Weighted average, not a straight overwrite — buying the same
-    // product again at a different price shouldn't blow away what the
-    // earlier units actually cost, which matters for accurate profit
-    // figures on whichever units end up sold.
-    existingStock.purchasePricePerUnit = combinedQty>0 ? ((oldQty*oldPrice)+(newQty*newPrice))/combinedQty : newPrice;
-    return existingStock;
-  }
+  // Same product already in stock? Add a new batch with its name and
+  // category (see savePurchase) instead of averaging into the old batch.
+  const sameProduct = state.items.find(i=>!i.isPreorder && !i.isCancelled && productKey(i.name)===productKey(line.name));
   const item = {
-    id: uid(), name: line.name, ...autoCategoryFields(line.name, "Other"), quantityPurchased: line.quantity || 1,
+    id: uid(), name: sameProduct ? sameProduct.name : line.name,
+    ...(sameProduct ? { category: sameProduct.category||"Other", subcategory: sameProduct.subcategory||"" } : autoCategoryFields(line.name, "Other")),
+    quantityPurchased: line.quantity || 1,
     purchasePricePerUnit: unitCost, retailer: order.retailer, purchaseDate: order.orderDate || todayISO(),
     notes: order.fromEmail ? "Auto-added from email sync — please verify item name, quantity, and price." : "",
     isPreorder: false, expectedArrival: null, isCancelled: false, image: null, purchaseMethod: "online", sales: []
@@ -10794,12 +10958,15 @@ function exportData(){
 
 function downloadCSV(filename, headers, rows){
   const escapeCsv = v => {
-    const s = String(v==null ? "" : v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g,'""')}"` : s;
+    let s = String(v==null ? "" : v);
+    // A cell starting with = + - @ (or tab/CR) is run as a formula by Excel/Sheets.
+    // Plain numbers like -12.50 are left alone; anything else gets a leading '.
+    if(typeof v!=="number" && /^[=+\-@\t\r]/.test(s) && !/^[-+]?\d+(?:\.\d+)?$/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g,'""')}"` : s;
   };
   const lines = [headers.map(escapeCsv).join(",")];
   rows.forEach(row => lines.push(row.map(escapeCsv).join(",")));
-  const csv = lines.join("\r\n");
+  const csv = "\uFEFF" + lines.join("\r\n");   // BOM so Excel reads £ and accents as UTF-8
   const blob = new Blob([csv], {type:"text/csv;charset=utf-8;"});
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -10816,6 +10983,7 @@ function downloadCSV(filename, headers, rows){
 // break on real address data — city/county names routinely contain
 // commas once quoted in a CSV field.
 function parseCsvText(text){
+  text = String(text||"").replace(/^\uFEFF/, "");
   const rows = [];
   let row = [], field = "", inQuotes = false;
   const chars = text.replace(/\r\n/g, "\n");
@@ -10834,7 +11002,7 @@ function parseCsvText(text){
     }
   }
   if(field.length || row.length){ row.push(field); rows.push(row); }
-  return rows.filter(r => r.some(c => c.trim().length));
+  return rows.filter(r => r.some(c => c.trim().length)).map(r=>r.map(c=>c.replace(/^'(?=[=+\-@])/, "")));
 }
 
 /* ---------------- Utility ---------------- */
@@ -10848,6 +11016,7 @@ function bootApp(){
   render();
   initUpdater();
   refreshAccountInfo(); // loads email account status regardless of active tab, so auto-sync can start
+  if(window.__stateRecovered) setTimeout(()=>showToast("Your saved data couldn't be read, so Restock started fresh. A copy of it was kept — contact support before adding lots of new data.", "close"), 800);
   if(dedupePendingSales()) saveState();
   // Sales already waiting before automatic matching existed get suggestions
   // only — some may have been entered by hand already.

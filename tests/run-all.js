@@ -2,7 +2,7 @@
 // One-time: npm install --no-save jsdom   (only needed for the app smoke test)
 const { spawnSync } = require("child_process");
 const path = require("path");
-const suites = ["matcher.test.js", "tax.test.js", "classifier.test.js", "app.smoke.test.js"];
+const suites = ["matcher.test.js", "tax.test.js", "classifier.test.js", "app.smoke.test.js", "robustness.test.js"];
 let failed = 0;
 for(const s of suites){
   console.log("\n== " + s);

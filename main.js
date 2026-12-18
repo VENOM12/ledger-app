@@ -541,9 +541,9 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
         // carry an unsubscribe link without actually being unwanted noise.
         const matchedRule = fromEmail ? rules.find(r => fromEmail.includes(r.senderPattern)) : null;
         if (matchedRule) {
-          const amtMatch = bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
-                            bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/);
-          const amount = amtMatch ? parseFloat(amtMatch[1].replace(',', '')) : null;
+          const amtMatch = bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)[\s\S]{0,15}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i) ||
+                            bodyText.match(/[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/);
+          const amount = amtMatch ? parseMoney(amtMatch[1]) : null;
           const expenseDate = (parsed.date || t.envDate || new Date()).toISOString();
           expenseResults.push({
             amount, tag: matchedRule.tag, description: subject,
@@ -555,13 +555,6 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           continue;
         }
 
-        const ebayTransactional = /ebay\./i.test(fromAddr.address || '') && /(you made the sale|cancel|refund)/i.test(subject);
-        if (blockPromotions && !ebayTransactional && looksPromotional(subject, bodyText, parsed.headers)) {
-          if (isSmyths) diag.smyPromo++;
-          if (messageId) newlySeenIds.push(messageId); // deliberately filtered as promotional — a definitive outcome
-          continue;
-        }
-
         const toAddr = (parsed.to && parsed.to.value && parsed.to.value[0]) || {};
 
         const classified = classifyEmail({
@@ -570,8 +563,22 @@ async function syncOneAccount(acc, { blockPromotions, excludeList, rules }) {
           fromName: fromAddr.name || '',
           fromEmail: fromAddr.address || '',
           toEmail: toAddr.address || '',
-          date: (parsed.date || t.envDate || new Date()).toISOString()
+          date: (parsed.date || t.envDate || new Date()).toISOString(),
+          senderVerified: senderPassedDmarc(parsed.headers, fromAddr.address || '')
         });
+
+        // Promotional filter: only throw an email away as marketing if it
+        // ISN'T a real order/sale. Order confirmations often carry a
+        // "Coupon -£5" line or a "10% off your next order" footer, and those
+        // must never be binned (they'd also be marked seen and never retried).
+        const ebayTransactional = /ebay\./i.test(fromAddr.address || '') && /(you made the sale|cancel|refund)/i.test(subject);
+        const looksLikeRealOrder = classified && classified.status !== 'confirmed' ? true
+          : classified && (classified.orderNumber || (classified.lineItems && classified.lineItems.length && classified.price));
+        if (blockPromotions && !ebayTransactional && !looksLikeRealOrder && looksPromotional(subject, bodyText, parsed.headers)) {
+          if (isSmyths) diag.smyPromo++;
+          if (messageId) newlySeenIds.push(messageId); // deliberately filtered as promotional — a definitive outcome
+          continue;
+        }
         if (classified) {
           if (isSmyths) diag.smyOk++;
           classified.messageId = messageId || null;
@@ -771,6 +778,21 @@ function stripHtmlToText(html) {
     .trim();
 }
 
+// True only when the receiving mail server says the email genuinely came
+// from the domain in its From address (DMARC pass, or SPF+DKIM pass for it).
+function senderPassedDmarc(headers, fromAddress) {
+  try {
+    const domain = String(fromAddress || '').split('@')[1];
+    if (!domain || !headers || typeof headers.get !== 'function') return false;
+    let ar = headers.get('authentication-results');
+    if (!ar) return false;
+    ar = (Array.isArray(ar) ? ar.join(' ; ') : String(typeof ar === 'object' && ar.value ? ar.value : ar)).toLowerCase();
+    const d = domain.toLowerCase().replace(/\./g, '\\.');
+    if (new RegExp('dmarc=pass[^;]*header\\.from=(?:[a-z0-9-]+\\.)*' + d).test(ar)) return true;
+    return /dmarc=pass/.test(ar) && new RegExp('dkim=pass[^;]*header\\.(?:i|d)=@?(?:[a-z0-9-]+\\.)*' + d).test(ar);
+  } catch (e) { return false; }
+}
+
 function looksPromotional(subject, bodyText, headers) {
   // Real order/shipping emails essentially never carry a List-Unsubscribe
   // header — that's a marketing-platform signature (Mailchimp, Klaviyo, etc).
@@ -925,9 +947,23 @@ ipcMain.handle('taxRecords:openFolder', () => {
 // isn't second-guessed. Shared between the order-level total and
 // individual line items, since either can independently hit this same
 // Gmail-forwarding data loss.
+// Reads a money amount the way it's written in an email: "1,500.00" (UK
+// thousands separator), "1500.00", "1500", or "12,99" (comma decimal). A
+// comma followed by exactly three digits is a thousands separator; a comma
+// followed by one or two digits is a decimal point.
+function parseMoney(raw) {
+  const t = String(raw == null ? '' : raw).trim().replace(/\s/g, '');
+  if (!t) return null;
+  let v;
+  if (/^[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?$/.test(t)) v = parseFloat(t.replace(/,/g, ''));
+  else if (/^[0-9]+,[0-9]{1,2}$/.test(t)) v = parseFloat(t.replace(',', '.'));
+  else v = parseFloat(t.replace(/,/g, ''));
+  return isFinite(v) ? v : null;
+}
+
 function recoverMissingDecimal(rawStr) {
   const cleaned = (rawStr || '').replace(/,/g, '');
-  let value = cleaned ? parseFloat(cleaned) : null;
+  let value = parseMoney(rawStr);
   if (cleaned && !/[.,]/.test(rawStr) && cleaned.length >= 4 && value > 2000) {
     value = parseFloat(cleaned.slice(0, -2) + '.' + cleaned.slice(-2));
   }
@@ -979,7 +1015,7 @@ function parseQtyItemPriceTable(bodyText) {
       const code = /\s+([A-Z]{1,3}\d[A-Z0-9]{3,})\b\s*(.*)$/.exec(name);
       if (code) { rest = code[2]; name = name.slice(0, code.index); }
       if (addr0 === null && rest) addr0 = rest;
-      rows.push({ name: name.trim().replace(/\s{2,}/g, ' '), quantity: parseInt(rmm[1], 10) || 1, linePrice: parseFloat(rmm[3].replace(',', '')) });
+      rows.push({ name: name.trim().replace(/\s{2,}/g, ' '), quantity: parseInt(rmm[1], 10) || 1, linePrice: parseMoney(rmm[3]) });
     }
     return rows.length ? { items: rows, address: addr0 } : null;
   }
@@ -992,7 +1028,7 @@ function parseQtyItemPriceTable(bodyText) {
     if (!cur && /^(?:sub\s*-?total|total\b|delivery\b|\*?what happens next)/i.test(l)) break;
     const pm = priceRe.exec(l);
     if (pm) {
-      if (cur) { cur.price = parseFloat(pm[1].replace(',', '')); items.push(cur); cur = null; }
+      if (cur) { cur.price = parseMoney(pm[1]); items.push(cur); cur = null; }
       continue;
     }
     const rm = !cur && /^(\d{1,3})\s+(\S.*)$/.exec(l);
@@ -1018,7 +1054,7 @@ function parseQtyItemPriceTable(bodyText) {
 function parseStackedTotals(bodyText) {
   const lines = (bodyText || '').split(/\r?\n/).map(l => l.trim());
   const labelRe = /^(?:(?:payment|order|grand)\s+total|sub-?total|total|(?:delivery|shipping|postage)(?:\s*(?:cost|charge|fee))?|discount[^\d£$€]{0,30}|vat|tax|(?:promo|voucher)[^\d£$€]{0,30})$/i;
-  const valueRe = /^(-?)\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)$/;
+  const valueRe = /^(-?)\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)$/;
   for (let i = 0; i < lines.length; i++) {
     if (!/^total$/i.test(lines[i])) continue;
     const labels = [];
@@ -1031,7 +1067,7 @@ function parseStackedTotals(bodyText) {
       if (lines[j] === '') continue;
       const m = valueRe.exec(lines[j]);
       if (!m) break;
-      const n = parseFloat(m[2].replace(',', ''));
+      const n = parseMoney(m[2]);
       vals.push(m[1] ? -n : n);
     }
     if (labels.length < 2 || vals.length < 2 || vals.length > labels.length) continue;
@@ -1044,7 +1080,28 @@ function parseStackedTotals(bodyText) {
   return null;
 }
 
-function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }) {
+// Real Amazon sending domains only (amazon.co.uk, amazon.com, amazon.de, …) —
+// "amazon" appearing anywhere in a lookalike address is not enough.
+function isAmazonDomain(addr) {
+  return /@(?:[a-z0-9-]+\.)*amazon\.(?:co\.uk|com|de|fr|it|es|nl|se|pl|ca|com\.au|co\.jp|in|com\.be|ie)$/i.test(String(addr || '').trim());
+}
+
+// "Your order has been cancelled" — but not policy text that only says
+// what WOULD happen: "...until your payment is updated or your order is
+// cancelled", "otherwise the order is cancelled", "if ... the order is cancelled".
+function definiteCancel(hay) {
+  const re = /(?:order|item)s?\s+(?:[A-Z0-9-]{5,20}\s+)?(?:(?:has|have|had)\s+(?:now\s+)?been|was|were|is|are)\s+cancell?ed/gi;
+  let m;
+  while ((m = re.exec(hay))) {
+    const before = hay.slice(Math.max(0, m.index - 80), m.index);
+    if (/\b(?:or|otherwise|else|unless|until|if|when|once|before)\b(?:\s+(?:your|the|this|an?))?\s*$/i.test(before)) continue;
+    if (/\b(?:if|unless|until|otherwise)\b[^.!?\n]{0,80}$/i.test(before)) continue;
+    return true;
+  }
+  return false;
+}
+
+function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date, senderVerified }) {
   // Invisible Unicode formatting characters (zero-width spaces, RTL/LTR
   // embedding marks, word joiners, BOM) show up in real marketing emails
   // and silently break "\s*" gap-matching between a label and its value —
@@ -1083,7 +1140,9 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // Stripped specifically as this exact sequence, so a genuine "your
   // order has shipped" sentence anywhere else in the same email is
   // completely unaffected.
-  const stripProgressTracker = s => (s || '').replace(/processing\s+processing\s+shipped\s+out\s+for\s+delivery\s+delivered/gi, ' ').replace(/\bprocessing\s+shipped\s+out\s+for\s+delivery\s+delivered\b/gi, ' ');
+  // Status-tracker widgets flatten to "Processing Shipped Out for Delivery Delivered" — and in some
+  // plain-text parts with no spaces at all ("ProcessingShippedOut for DeliveryDelivered").
+  const stripProgressTracker = s => (s || '').replace(/(?:order\s*)?(?:placed\s*)?processing\s*(?:processing\s*)?shipped\s*out\s*for\s*delivery\s*delivered/gi, ' ');
   bodyText = stripProgressTracker(bodyText);
 
   // Carrier senders (DPD, Evri, ...) — worked out up here because the status
@@ -1118,7 +1177,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // payout email for £120 became a phantom £120 sale. Those are ignored
   // outright now. Other platforms keep the broader wording.
   const isEbaySender = /ebay\./i.test(fromEmail || '') || /ebay/i.test(fromName || '');
-  const ebaySaleSubject = /you made the sale|\bitem sold\b|your items? (?:has |have )?sold|you['\u2019]?ve sold|\byou sold\b|\bsold!/i.test(subject);
+  const ebaySaleSubject = /you made the sale|\bitem sold\b|your items? (?:has |have )?sold|you['\u2019]?ve sold|\byou sold\b|\bsold!|sie haben [^\n]{0,80}verkauft|artikel verkauft|vous avez vendu|objet vendu|hai venduto|oggetto venduto|has vendido|art[ií]culo vendido/i.test(subject);
   // eBay is where this user SELLS, so the only thing worth detecting from an
   // eBay email is a sale. Everything else eBay sends \u2014 purchase/"order
   // confirmed" notices, dispatch and delivery updates, payout/funds emails,
@@ -1138,9 +1197,10 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     if (!ebayCancel && !ebayRefund) return null;
     const oidM = bodyText.match(/\b(\d{2}-\d{5}-\d{5})\b/) || subject.match(/\b(\d{2}-\d{5}-\d{5})\b/);
     if (!oidM) return null;
-    const amtM = bodyText.match(/refund(?:ed)?(?:\s+amount|\s+total)?\s*:?[\s\S]{0,30}?[\u00a3$\u20ac]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/i);
+    const amtRe = /refund(?:ed)?(?:\s+amount|\s+total)?\s*:?[\s\S]{0,30}?[\u00a3$\u20ac]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/i;
+    const amtM = bodyText.match(amtRe) || subject.match(amtRe) || subject.match(/[\u00a3$\u20ac]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/);
     return { status: 'ebay_reversal', platform: 'eBay', kind: ebayCancel ? 'cancel' : 'refund', ebayOrderId: oidM[1],
-      refundAmount: ebayRefund && amtM ? parseFloat(amtM[1].replace(/,/g, '')) : null, subject, date, fromEmail };
+      refundAmount: ebayRefund && amtM ? parseMoney(amtM[1]) : null, subject, date, fromEmail };
   }
   let status = null;
   if (isEbaySender ? ebaySaleSubject : /(you sold|item sold|has sold|your listing sold|congratulations.*sold|payment received|you.ve been paid|payout (of|is|available)|funds available)/i.test(hay)) status = 'sold';
@@ -1159,7 +1219,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // CANCELLED because of it. So that wording only counts when the email is not
   // a ready-to-collect notice and the sentence is not an "if ..." condition.
   else if (
-    /(?:order|item)s?\s+(?:[A-Z0-9-]{5,20}\s+)?(?:(?:has|have|had)\s+(?:now\s+)?been|was|were|is|are)\s+cancell?ed|\b(?:it|they)\s+(?:has|have)\s+been\s+cancell?ed|order\s+cancell?ed\s*:|we['\u2019]?ve\s+cancell?ed\s+your|we\s+have\s+cancell?ed\s+your/i.test(hay) ||
+    definiteCancel(hay) ||
+    /\b(?:it|they)\s+(?:has|have)\s+been\s+cancell?ed|order\s+cancell?ed\s*:|we['\u2019]?ve\s+cancell?ed\s+your|we\s+have\s+cancell?ed\s+your/i.test(hay) ||
     (/\bcancell?ed\b/i.test(subject) && !/\b(?:if|will|unless|how\s+to|request)\b/i.test(subject)) ||
     (!/ready (?:to|for) collect|ready for pick ?up/i.test(hay) && /will\s+be\s+cancell?ed/i.test(hay) && !/\b(?:if|unless|should|when|once)\b[^.]{0,200}will\s+be\s+cancell?ed/i.test(hay))
   ) status = 'cancelled';
@@ -1173,7 +1234,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // hold" language for unrelated reasons, so the sender is checked too,
   // not just the body text. "baa-customer-appeal" is Amazon's own sender
   // pattern regardless of body language (covers a real Swedish example).
-  else if ((/sign in to resolve|account is (?:temporarily )?(?:on hold|closed|suspended|st[äa]ngt|avst[äa]ngt)/i.test(hay) && /amazon/i.test(fromEmail)) || /baa-customer-appeal/i.test(fromEmail)) status = 'account_suspended';
+  else if ((/sign in to resolve|account is (?:temporarily )?(?:on hold|closed|suspended|st[äa]ngt|avst[äa]ngt)/i.test(hay) && isAmazonDomain(fromEmail)) || (/baa-customer-appeal/i.test(fromEmail) && isAmazonDomain(fromEmail))) status = 'account_suspended';
   // A real "please update your payment" notice comes with an actual
   // deadline ("before 15 July 2026..."). A routine order confirmation can
   // ALSO contain nearly identical trigger phrasing though — Pokémon
@@ -1216,7 +1277,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // pattern already fixed once for delivered/out_for_delivery above.
   // Excluding that specific future-tense construction while still
   // catching genuine shipped notifications.
-  else if ((/shipped|on its way|tracking number|has shipped|getting a shipment|being prepared to ship|we['\u2019]?ve\s+(?:dispatched|despatched)|\b(?:dispatched|despatched)\s+(?:today|your)|\bdispatch(?:ed)?\s+(?:confirmation|notification)\s*:/.test(hay) || (/\b(?:dispatched|despatched)\b/i.test(subject) && !/\b(?:will|once|when|if)\b/i.test(subject)) || (/(?:^|[.!]\s+)(?:your\s+)?(?:order|items?|parcel)[^.]{0,60}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText) && !/(?:until|once|when|if|before)\b[^.]{0,120}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText))) && !/will\s+be\s+shipped|will\s+ship\b|be\s+shipped\s+after|ready\s+to\s+be\s+shipped|to\s+be\s+shipped|(?:once|when|until|as\s+soon\s+as)\s+(?:it|your\s+order|the\s+order|your\s+items?)\s+(?:has|have|is|are)\s+(?:been\s+)?(?:shipped|dispatched)/i.test(hay)) status = 'shipped';
+  else if ((/\bshipped\b|on its way|tracking number|has shipped|getting a shipment|being prepared to ship|we['\u2019]?ve\s+(?:dispatched|despatched)|\b(?:dispatched|despatched)\s+(?:today|your)|\bdispatch(?:ed)?\s+(?:confirmation|notification)\s*:/.test(hay) || (/\b(?:dispatched|despatched)\b/i.test(subject) && !/\b(?:will|once|when|if)\b/i.test(subject)) || (/(?:^|[.!]\s+)(?:your\s+)?(?:order|items?|parcel)[^.]{0,60}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText) && !/(?:until|once|when|if|before)\b[^.]{0,120}\b(?:has|have)\s+been\s+(?:dispatched|despatched)/i.test(bodyText))) && !/will\s+be\s+shipped|will\s+ship\b|be\s+shipped\s+after|ready\s+to\s+be\s+shipped|to\s+be\s+shipped|(?:once|when|until|as\s+soon\s+as)\s+(?:it|your\s+order|the\s+order|your\s+items?)\s+(?:has|have|is|are)\s+(?:been\s+)?(?:shipped|dispatched)/i.test(hay)) status = 'shipped';
   // Real order confirmations often say "Thanks for your order" rather than
   // the "Thank you for your order" this used to require exactly.
   else if (/order confirmation|thanks?\s*(?:you\s*)?for\s*(?:your\s+(?:order|purchase)|placing\s+(?:your|an)\s+order|shopping)|order received|we.ve received your order|your order has been placed|order summary|order details|processing\s+(?:your\s+)?order|currently\s+processing\s+your\s+order|pre-?order\s+(?:is\s+confirmed|has\s+been\s+(?:confirmed|received))/i.test(hay)) status = 'confirmed';
@@ -1294,16 +1355,18 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     // would previously have missed it entirely. Newline-tolerant gap since
     // real emails put blank lines between a label and its value.
     const netMatch =
-      bodyText.match(/(?:you.ll (?:get|receive)|net (?:amount|proceeds|payout)|payout(?: amount)?|total earnings|you (?:earned|made)|\bsold)\s*:?[\s\S]{0,20}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i);
-    const grossMatch = bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/);
-    const soldLabel = bodyText.match(/\bSold\s*:\s*[£$€]\s?([0-9][0-9,]*(?:\.[0-9]{2})?)/);
-    const netAmount = soldLabel ? parseFloat(soldLabel[1].replace(/,/g, '')) : (netMatch ? parseFloat(netMatch[1].replace(',', '')) : null);
-    const grossAmount = grossMatch ? parseFloat(grossMatch[1].replace(',', '')) : null;
+      bodyText.match(/(?:you.ll (?:get|receive)|net (?:amount|proceeds|payout)|payout(?: amount)?|total earnings|you (?:earned|made)|\bsold)\s*:?[\s\S]{0,20}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
+    const grossMatch = bodyText.match(/[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/);
+    const soldLabel = bodyText.match(/\b(?:Sold|Verkauft|Vendu|Venduto|Vendido)\s*:\s*[£$€]\s?([0-9][0-9.,]*(?:[.,][0-9]{2})?)/) || bodyText.match(/\b(?:Sold|Verkauft|Vendu|Venduto|Vendido)\s*:\s*([0-9][0-9.,]*(?:[.,][0-9]{2})?)\s*(?:£|\$|€|EUR|GBP)/);
+    const netAmount = soldLabel ? parseMoney(soldLabel[1]) : (netMatch ? parseMoney(netMatch[1]) : null);
+    // the item total is the "Sold:" figure; the first £ in the email can be buyer-paid protection/postage
+    const grossAmount = soldLabel ? parseMoney(soldLabel[1]) : (grossMatch ? parseMoney(grossMatch[1]) : null);
 
     const platform = /ebay/i.test(fromEmail) || /ebay/i.test(fromName) ? 'eBay' : retailer;
 
-    const qtyMatch = bodyText.match(/quantity sold\s*:?[\s\S]{0,10}?(\d{1,3})/i);
-    const quantitySold = qtyMatch ? parseInt(qtyMatch[1], 10) : null;
+    const QTY_WORDS = { one:1, two:2, three:3, four:4, five:5, six:6, seven:7, eight:8, nine:9, ten:10, eleven:11, twelve:12, thirteen:13, fourteen:14, fifteen:15, sixteen:16, seventeen:17, eighteen:18, nineteen:19, twenty:20 };
+    const qtyMatch = bodyText.match(/(?:quantity sold|verkaufte menge|quantit[ée] vendue|quantit[àa] venduta|cantidad vendida)\s*:?[\s\S]{0,10}?(\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b/i);
+    const quantitySold = qtyMatch ? (/^\d+$/.test(qtyMatch[1]) ? parseInt(qtyMatch[1], 10) : QTY_WORDS[qtyMatch[1].toLowerCase()] || null) : null;
 
     // eBay order ids are always NN-NNNNN-NNNNN. The old loose pattern could
     // latch onto unrelated text after the word "order", giving the same
@@ -1333,7 +1396,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     // matched on the renderer side against every tracked order's "sent to"
     // address, the same reliable per-account signal used for payment-issue
     // matching.
-    return { status, retailer, subject, date, fromEmail, toEmail: toEmail || null };
+    return { status, retailer, subject, date, fromEmail, toEmail: toEmail || null, senderVerified: senderVerified === true };
   }
 
   if (status === 'action_required') {
@@ -1369,19 +1432,20 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   const stackedTotals = parseStackedTotals(bodyText);
   // "Total Including Delivery £ 53.98" (Very) — the real total, ahead of the
   // generic "Total" pattern which would otherwise land on "Sub Total".
-  const inclDeliveryMatch = bodyText.match(/total\s+incl(?:uding|\.)?\s+(?:delivery|postage|shipping|vat)[^\d£$€\n]{0,15}[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
+  const inclDeliveryMatch = bodyText.match(/total\s+incl(?:uding|\.)?\s+(?:delivery|postage|shipping|vat)[^\d£$€\n]{0,15}[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
   const priceMatch = (stackedTotals && stackedTotals.total > 0) ? [null, String(stackedTotals.total)] :
     inclDeliveryMatch ||
-    bodyText.match(/total\s+charged\s+to[\s\S]{0,40}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
-    bodyText.match(/total\s+paid[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
-    bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)(?!\s*tax)(?!\s*(?:discount|saving|saved|reduction))[\s\S]{0,15}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
-    bodyText.match(/order\s+total(?!\s*includes)[\s\S]{0,30}?[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i) ||
+    bodyText.match(/total\s+charged\s+to[\s\S]{0,40}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i) ||
+    bodyText.match(/total\s+paid[\s\S]{0,15}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i) ||
+    bodyText.match(/(?<!sub)\btotal\*?(?!\s*includes)(?!\s*tax)(?!\s*(?:discount|saving|saved|reduction))[\s\S]{0,15}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i) ||
+    bodyText.match(/order\s+total(?!\s*includes)[\s\S]{0,30}?[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i) ||
     // Currency-code-before-number ("GBP 759.99") — confirmed against a
     // real Microsoft order using this format throughout with no £/$/€
-    // symbol anywhere at all, the reverse of the "35.99 GBP" case
-    // already handled for Amazon elsewhere in this function.
+    // symbol anywhere at all. The number-first "35.99 GBP" form is the next pattern.
     bodyText.match(/order\s+total\*?\s*\*?\s*(?:GBP|USD|EUR|CAD|AUD|NZD)\s*([\d.,]+)/i) ||
-    bodyText.match(/[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/) ||
+    // Number-first currency code ("Order Total: 35.99 GBP")
+    bodyText.match(/(?<!sub)\btotal\*?[^\n\d]{0,20}([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*(?:GBP|USD|EUR|CAD|AUD|NZD)\b/i) ||
+    bodyText.match(/[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/) ||
     bodyText.match(/\b(?:GBP|USD|EUR|CAD|AUD|NZD)\s*([\d.,]+)/i);
   const price = recoverMissingDecimal(priceMatch ? priceMatch[1] : null);
 
@@ -1416,6 +1480,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     bodyText.match(/\*?\s*Order\s+Number\s*\*?\s*:?\s*\n+\s*\*?\s*([A-Z0-9-]{5,20})\b/i) ||
     bodyText.match(/order\s+cancell?ed\s*:\s*([A-Z0-9-]{5,20})\b/i) ||
     subject.match(/\byour order\s+#?\s*(\d{6,15})\b/i) ||
+    // Hyphen-grouped numbers in the subject ("...Store Order 365-4919-5388")
+    subject.match(/\border\s+(?:number\s+|no\.?\s+)?#?\s*(\d{2,5}(?:-\d{2,6}){1,3})\b/i) ||
     subject.match(/\border\s+(?:number\s+)?#?\s*([A-Z]{2,3}\d{6,12})\b/i) ||
     bodyText.match(/argos\.co\.uk\/order\/tracking\/(\d{6,15})/i) ||
     subject.match(/#\s?([A-Z0-9-]{5,20})/);
@@ -1432,13 +1498,23 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // very much had one.
   const deliveryMatch = bodyText.match(/(?:estimated delivery|arriving|expected by|delivery date)[^\n]{0,40}?(?:([A-Za-z]{3,9})\.?\s+(\d{1,2})|(\d{1,2})\s+([A-Za-z]{3,9})\.?)(?:,?\s+(\d{4}))?/i);
   let expectedDelivery = null;
-  if (deliveryMatch) {
+  const isoDelivery = bodyText.match(/(?:estimated delivery|arriving|expected (?:by|delivery)|delivery date|deliver(?:y|ed) by)[^\n]{0,30}?\b(\d{4})-(\d{2})-(\d{2})\b/i);
+  if (isoDelivery) {
+    const mm = parseInt(isoDelivery[2], 10), dd = parseInt(isoDelivery[3], 10);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) expectedDelivery = `${isoDelivery[1]}-${isoDelivery[2]}-${isoDelivery[3]}`;
+  }
+  if (deliveryMatch && !expectedDelivery) {
     // Groups 1/2 are the month-first form, 3/4 the day-first form —
     // exactly one pair is populated depending on which alternative
     // matched, so normalize both down to a single "Month Day" string
     // `new Date()` can actually parse.
-    const month = deliveryMatch[1] || deliveryMatch[4];
-    const day = deliveryMatch[2] || deliveryMatch[3];
+    let month = deliveryMatch[1] || deliveryMatch[4];
+    let day = deliveryMatch[2] || deliveryMatch[3];
+    // "Fri 18 Dec": the weekday got read as the month — re-read day-first after it.
+    if (/^(?:mon|tue|wed|thu|fri|sat|sun)/i.test(month || '')) {
+      const rest = bodyText.slice(deliveryMatch.index).match(/(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})/i);
+      if (rest) { day = rest[1]; month = rest[2]; }
+    }
     const yearPart = deliveryMatch[5];
     let dateStr = `${month} ${day}`;
     const emailDate = new Date(date);
@@ -1509,8 +1585,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // each item's stock cost, since 'price' is the full amount charged.
   if (stackedTotals && stackedTotals.total > 0 && stackedTotals.postage != null && stackedTotals.postage > 0) result.postage = stackedTotals.postage;
   if (!(stackedTotals && stackedTotals.total > 0) && inclDeliveryMatch) {
-    const dl = bodyText.match(/(?:^|\s)\*?(?:delivery|shipping|postage)(?:\s*(?:cost|charge|fee))?\*?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
-    if (dl) { const pv = parseFloat(dl[1].replace(',', '')); if (pv > 0) result.postage = pv; }
+    const dl = bodyText.match(/(?:^|\s)\*?(?:delivery|shipping|postage)(?:\s*(?:cost|charge|fee))?\*?\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
+    if (dl) { const pv = parseMoney(dl[1]); if (pv > 0) result.postage = pv; }
   }
 
   if (status === 'ready_for_collection') {
@@ -1653,13 +1729,13 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
 
     const afterChunk = bodyText.slice(skuHit.index, skuHit.index + 200);
     const qtyMatch = afterChunk.match(/Qty\s*:?\s*\n?\s*(\d{1,4})/i);
-    const priceMatch2 = afterChunk.match(/Price\s*:?\s*\n?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/i);
+    const priceMatch2 = afterChunk.match(/Price\s*:?\s*\n?\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
 
     if (name && name.length >= 4 && qtyMatch && priceMatch2) {
       lineItems.push({
         name: name.replace(/\s{2,}/g, ' '),
         quantity: parseInt(qtyMatch[1], 10) || 1,
-        price: parseFloat(priceMatch2[1].replace(',', ''))
+        price: parseMoney(priceMatch2[1])
       });
     }
   }
@@ -1671,7 +1747,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     // between the quantity and the price, at 21 characters just barely
     // over the old limit, which was enough to silently fail the whole
     // match despite everything else being right there.
-    const simpleLineRe = /([A-Za-z0-9][^\n$£€]{4,70}?)\s*(?:Qty|Quantity)[:\s]*(\d{1,3})[^\n$£€]{0,40}[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/gi;
+    const simpleLineRe = /([A-Za-z0-9][^\n$£€]{4,70}?)\s*(?:Qty|Quantity)[:\s]*(\d{1,3})[^\n$£€]{0,40}[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/gi;
     let lm;
     while ((lm = simpleLineRe.exec(bodyText)) !== null && lineItems.length < 20) {
       // When the source email has no real text/plain part, newlines get
@@ -1714,7 +1790,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       lineItems.push({
         name: cleanName,
         quantity: parseInt(lm[2], 10) || 1,
-        price: parseFloat(lm[3].replace(',', ''))
+        price: parseMoney(lm[3])
       });
     }
   }
@@ -1729,13 +1805,13 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // fallback patterns both require a $/£/€ character that's never
   // present in this exact format.
   if (lineItems.length === 0) {
-    const bulletCurrencyCodeRe = /\*\s*([^\n]{4,250}?)\s*\n\s*Quantity:\s*(\d{1,3})\s*\n\s*([0-9]+(?:[.,][0-9]{2})?)\s*(?:GBP|USD|EUR|CAD|AUD|NZD)\b/gi;
+    const bulletCurrencyCodeRe = /\*\s*([^\n]{4,250}?)\s*\n\s*Quantity:\s*(\d{1,3})\s*\n\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)\s*(?:GBP|USD|EUR|CAD|AUD|NZD)\b/gi;
     let lm2;
     while ((lm2 = bulletCurrencyCodeRe.exec(bodyText)) !== null && lineItems.length < 20) {
       lineItems.push({
         name: lm2[1].trim().replace(/\s{2,}/g, ' '),
         quantity: parseInt(lm2[2], 10) || 1,
-        price: parseFloat(lm2[3].replace(',', ''))
+        price: parseMoney(lm2[3])
       });
     }
   }
@@ -1769,11 +1845,11 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // order confirmation, that has no "Qty:" label anywhere for any of
   // the earlier patterns to find.
   if (lineItems.length === 0) {
-    const multiplySignRe = /([A-Za-z0-9][^\n]{2,120}?)\s*×\s*(\d{1,3})\s+[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/g;
+    const multiplySignRe = /([A-Za-z0-9][^\n]{2,120}?)\s*×\s*(\d{1,3})\s+[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/g;
     let mm;
     while ((mm = multiplySignRe.exec(bodyText)) !== null && lineItems.length < 20) {
       const qty = parseInt(mm[2], 10) || 1;
-      const lineTotal = parseFloat(mm[3].replace(',', ''));
+      const lineTotal = parseMoney(mm[3]);
       // The same lookback that lets a genuinely long product name
       // through can also reach into preceding order-status prose —
       // confirmed a real email had "...is now being processed: 22465"
@@ -1808,7 +1884,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       const name = beforeCode.slice(lastBoundaryEnd).trim().replace(/\s{2,}/g, ' ');
       if (!name || /^[\d.,]+$/.test(name)) continue;
       const qty = parseInt(cm[1], 10) || 1;
-      const lineTotal = parseFloat(cm[2].replace(',', ''));
+      const lineTotal = parseMoney(cm[2]);
       lineItems.push({ name, quantity: qty, price: qty ? lineTotal / qty : lineTotal });
     }
   }
@@ -1908,7 +1984,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       // Stripping everything up through the last "Price" is safe since
       // the real product name always immediately follows that header.
       const name = wm[1].trim().replace(/\s{2,}/g, ' ').replace(/^.*\bPrice\s+/i, '');
-      lineItems.push({ name, quantity: qty, price: parseFloat(wm[3].replace(',', '')) });
+      lineItems.push({ name, quantity: qty, price: parseMoney(wm[3]) });
     }
   }
   // "Name SKU: XXXX Qty Price" all run together on effectively one line
@@ -1927,7 +2003,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
     while ((sim = skuInlineRe.exec(bodyText)) !== null && lineItems.length < 20) {
       const qty = parseInt(sim[2], 10) || 1;
       const name = sim[1].trim().replace(/\s{2,}/g, ' ').replace(/^.*\bQty\s+Price\s+/i, '');
-      lineItems.push({ name, quantity: qty, price: parseFloat(sim[3].replace(',', '')) });
+      lineItems.push({ name, quantity: qty, price: parseMoney(sim[3]) });
     }
   }
   // "Items Qty Price <name> Ref: 259351 3 £89.97" — Smyths confirmation and
@@ -1937,20 +2013,20 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   if (lineItems.length === 0) {
     const seg = (bodyText.match(/\bQty\s+Price\s+([\s\S]*?)(?:\bSub-?total\b|\bTotal\b|$)/i) || [])[1];
     if (seg) {
-      const refRe = /(\S.*?)\s+Ref(?:erence)?:?\s*([A-Za-z0-9-]{3,16})\s+(\d{1,3})\s+[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)/g;
+      const refRe = /(\S.*?)\s+Ref(?:erence)?:?\s*([A-Za-z0-9-]{3,16})\s+(\d{1,3})\s+[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/g;
       const rows = []; let rm;
       while ((rm = refRe.exec(seg)) !== null && rows.length < 20) {
-        rows.push({ name: rm[1].trim().replace(/\s{2,}/g, ' '), quantity: parseInt(rm[3], 10) || 1, shown: parseFloat(rm[4].replace(',', '')) });
+        rows.push({ name: rm[1].trim().replace(/\s{2,}/g, ' '), quantity: parseInt(rm[3], 10) || 1, shown: parseMoney(rm[4]) });
       }
       if (rows.length) {
-        const subM = bodyText.match(/sub\s*-?total\s*:?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
-        const sub = subM ? parseFloat(subM[1].replace(',', '')) : null;
+        const subM = bodyText.match(/sub\s*-?total\s*:?\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
+        const sub = subM ? parseMoney(subM[1]) : null;
         const asLine = rows.reduce((a, r) => a + r.shown, 0);
         const asUnit = rows.reduce((a, r) => a + r.quantity * r.shown, 0);
         const unitMode = sub != null && Math.abs(asUnit - sub) < 0.011 && Math.abs(asLine - sub) >= 0.011;
         rows.forEach(r => lineItems.push({ name: r.name, quantity: r.quantity, price: unitMode ? r.shown : (r.quantity ? r.shown / r.quantity : r.shown) }));
-        const dl = bodyText.match(/\bDelivery\s*:\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
-        if (dl && !result.postage) { const pv = parseFloat(dl[1].replace(',', '')); if (pv > 0) result.postage = pv; }
+        const dl = bodyText.match(/\bDelivery\s*:\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
+        if (dl && !result.postage) { const pv = parseMoney(dl[1]); if (pv > 0) result.postage = pv; }
       }
     }
   }
@@ -1968,7 +2044,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       if (!qm) continue;
       let pj = i + 1;
       while (pj < ls.length && ls[pj] === '') pj++;
-      const pm = pj < ls.length ? /^[$£€]\s?([0-9]+(?:[.,][0-9]{2})?)$/.exec(ls[pj]) : null;
+      const pm = pj < ls.length ? /^[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)$/.exec(ls[pj]) : null;
       if (!pm) continue;
       let nj = i - 1;
       while (nj >= 0 && (ls[nj] === '' || metaRe.test(ls[nj]))) nj--;
@@ -1979,7 +2055,7 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
       while (bj >= 0 && ls[bj] === '') bj--;
       if (bj >= 0 && /^[A-Za-z][A-Za-z'&.-]{1,19}$/.test(ls[bj]) && !/^(?:item|price|order|delivery|payment|total|subtotal|qty)$/i.test(ls[bj])) name = ls[bj] + ' ' + name;
       const qty = parseInt(qm[1], 10) || 1;
-      const lineTotal = parseFloat(pm[1].replace(',', ''));
+      const lineTotal = parseMoney(pm[1]);
       lineItems.push({ name: name.replace(/\s{2,}/g, ' '), quantity: qty, price: qty ? lineTotal / qty : lineTotal });
     }
   }
@@ -1990,8 +2066,8 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // (line total if neither or both do).
   const qtyTable = parseQtyItemPriceTable(bodyText);
   if (lineItems.length === 0 && qtyTable) {
-    const subM = bodyText.match(/sub\s*-?total[^\d£$€\n]{0,10}[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
-    const sub = subM ? parseFloat(subM[1].replace(',', '')) : null;
+    const subM = bodyText.match(/sub\s*-?total[^\d£$€\n]{0,10}[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
+    const sub = subM ? parseMoney(subM[1]) : null;
     const asLine = qtyTable.items.reduce((a, it) => a + (it.linePrice || 0), 0);
     const asUnit = qtyTable.items.reduce((a, it) => a + it.quantity * (it.linePrice || 0), 0);
     const unitMode = sub != null && Math.abs(asUnit - sub) < 0.011 && Math.abs(asLine - sub) >= 0.011;
@@ -2012,9 +2088,9 @@ function classifyEmail({ subject, bodyText, fromName, fromEmail, toEmail, date }
   // — but only when the numbers reconcile exactly (lines - discount + postage
   // = total), so an unrelated "discount" mention can never distort prices.
   if (lineItems.length && result.price != null) {
-    const dm = bodyText.match(/total\s+discount\s*:?\s*-?\s*[$£€]\s?([0-9]+(?:[.,][0-9]{1,2})?)/i);
+    const dm = bodyText.match(/total\s+discount\s*:?\s*-?\s*[$£€]\s?([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)/i);
     if (dm) {
-      const disc = parseFloat(dm[1].replace(',', ''));
+      const disc = parseMoney(dm[1]);
       const linesSum = lineItems.reduce((a, li) => a + (li.quantity || 1) * (li.price || 0), 0);
       const postageAmt = result.postage || 0;
       if (disc > 0 && linesSum > 0 && Math.abs(linesSum - disc + postageAmt - result.price) < 0.02) {

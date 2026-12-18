@@ -1,4 +1,4 @@
-/* Restock — UK (Scottish taxpayer) tax & finance engine.
+/* Restock — UK tax & finance engine (England, Wales, Northern Ireland and Scotland).
  *
  * Deterministic arithmetic only. No network, no AI, no app state. Loaded as
  * window.RestockTax in the app and via require() in Node tests.
@@ -106,11 +106,25 @@
       cfg.source = "No published figures for "+cfg.label+" yet — using "+base.label+" rates until you update them"; }
     const o = overrides && overrides[key];
     if(o){
-      ["personalAllowance","paTaperFrom","tradingAllowance","vatThreshold"].forEach(f=>{ if(o[f]!=null && o[f]!=="") cfg[f] = Number(o[f]); });
-      if(o.class4) Object.keys(o.class4).forEach(f=>{ if(o.class4[f]!=null && o.class4[f]!=="") cfg.class4[f] = Number(o.class4[f]); });
+      // Only sensible numbers are accepted; anything else keeps the published figure.
+      const okNum = (v, max) => v!=null && v!=="" && isFinite(Number(v)) && Number(v)>=0 && (max==null || Number(v)<=max);
+      const rejected = [];
+      ["personalAllowance","paTaperFrom","tradingAllowance","vatThreshold"].forEach(f=>{ if(o[f]==null || o[f]==="") return; if(okNum(o[f]) && !(f==="vatThreshold" && Number(o[f])<=0)) cfg[f] = Number(o[f]); else rejected.push(f); });
+      if(o.class4) Object.keys(o.class4).forEach(f=>{ if(!(f in cfg.class4) || o.class4[f]==null || o.class4[f]==="") return; const isRate = f==="main"||f==="additional";
+        if(okNum(o.class4[f], isRate ? 1 : null)) cfg.class4[f] = Number(o.class4[f]); else rejected.push("class4."+f); });
+      if(cfg.class4.upper < cfg.class4.lower){ cfg.class4 = JSON.parse(JSON.stringify(base.class4)); rejected.push("class4 limits"); }
       // band edits are kept per band set; older saves (Scottish only) had a plain "bands" list
       const ob = (o.bandsBySet && o.bandsBySet[reg.bandSet]) || (reg.bandSet==="scotland" && Array.isArray(o.bands) ? o.bands : null);
-      if(Array.isArray(ob) && ob.length) cfg.bands = ob.map(b=>({ name: b.name, upTo: b.upTo==null||b.upTo==="" ? null : Number(b.upTo), rate: Number(b.rate) }));
+      if(Array.isArray(ob) && ob.length){
+        const nb = ob.map(b=>({ name: String((b&&b.name)||"Band"), upTo: b==null||b.upTo==null||b.upTo==="" ? null : Number(b.upTo), rate: Number(b&&b.rate) }));
+        // Every band needs a rate between 0 and 100%, limits must rise, and only the last band is open-ended.
+        let ok = nb.every(b=>isFinite(b.rate) && b.rate>=0 && b.rate<=1);
+        let prev = 0;
+        nb.forEach((b,i)=>{ if(b.upTo==null){ if(i!==nb.length-1) ok = false; } else { if(!isFinite(b.upTo) || b.upTo<=prev) ok = false; prev = b.upTo; } });
+        if(nb[nb.length-1].upTo!=null) ok = false;
+        if(ok) cfg.bands = nb; else rejected.push("bands");
+      }
+      if(rejected.length) cfg.rejectedOverrides = rejected;
       cfg.overridden = true;
     }
     return cfg;
@@ -157,29 +171,50 @@
    * (the allowance is spread across 12 months), and that overpayment comes
    * off the bill; anything left over is a refund.
    */
-  function estimate(cfg, { tradingProfit, employmentIncome, otherIncome, payeTaxPaid }){
-    const profit = clamp0(tradingProfit||0);
-    const base = clamp0(employmentIncome||0) + clamp0(otherIncome||0);
+  /* Sideways loss relief (ITA 2007 s64): a trading loss can be set against the
+   * same year's other income. Since 6 April 2024 this is allowed on the cash
+   * basis too (FA 2024 removed s74E). The relief is capped at the greater of
+   * £50,000 or 25% of income (s24A). Whatever isn't used is carried forward
+   * against future profits of the same trade. It's a claim, so it's optional,
+   * and HMRC can refuse it if the trade isn't run commercially with a view
+   * to profit (s66). */
+  function lossRelief(loss, otherIncome){
+    loss = clamp0(loss); otherIncome = clamp0(otherIncome);
+    const cap = Math.max(50000, otherIncome*0.25);
+    const used = Math.min(loss, otherIncome, cap);
+    return { used: r2(used), carriedForward: r2(loss - used), cap: r2(cap) };
+  }
+  const num = v => { if(v==null) return 0; if(typeof v==="string" && !v.trim()) return 0; const n = Number(v); return isFinite(n) ? n : 0; };
+
+  function estimate(cfg, { tradingProfit, employmentIncome, otherIncome, payeTaxPaid, tradingLoss, claimLossRelief, voluntaryClass2 }){
+    const profit = clamp0(num(tradingProfit));
+    const income = clamp0(num(employmentIncome)) + clamp0(num(otherIncome));
+    const lr = claimLossRelief && profit===0 && num(tradingLoss)>0 ? lossRelief(num(tradingLoss), income) : null;
+    const base = income - (lr ? lr.used : 0);
+    const jobAlone = incomeTax(cfg, income);                 // what PAYE should have taken
     const without = incomeTax(cfg, base);
     const withT = incomeTax(cfg, base + profit);
     const it = r2(withT.tax - without.tax);                 // extra tax caused by trading
     const ni = class4NI(cfg, profit);
-    const payeKnown = payeTaxPaid!=null && payeTaxPaid!=="" && !isNaN(Number(payeTaxPaid));
-    const paye = payeKnown ? clamp0(Number(payeTaxPaid)) : without.tax;
-    const payeAdjustment = r2(without.tax - paye);           // + = PAYE took too little, − = too much
-    const net = r2(withT.tax - paye + ni.total);            // Self Assessment balance
+    const c2 = cfg.class2 && voluntaryClass2 && profit < cfg.class2.smallProfitsThreshold ? r2(cfg.class2.weekly*52) : 0;
+    const payeKnown = payeTaxPaid!=null && !(typeof payeTaxPaid==="string" && !payeTaxPaid.trim()) && isFinite(Number(payeTaxPaid));
+    const paye = payeKnown ? clamp0(Number(payeTaxPaid)) : jobAlone.tax;
+    const payeAdjustment = r2(jobAlone.tax - paye);          // + = PAYE took too little, − = too much
+    const net = r2(withT.tax - paye + ni.total + c2);       // Self Assessment balance
     const total = net > 0 ? net : 0;
     const refund = net < 0 ? r2(-net) : 0;
     const slices = withT.bands.map(b=>{ const w = without.bands.find(x=>x.name===b.name); return { name: b.name, rate: b.rate, amount: r2(b.amount - (w?w.amount:0)) }; })
       .filter(b=>b.amount>0.004).map(b=>Object.assign(b, { tax: r2(b.amount*b.rate) }));
     const paLost = without.personalAllowance - withT.personalAllowance;
     const marginal = (()=>{ const step = 100; const a = incomeTax(cfg, base+profit+step).tax - withT.tax; return (a + class4NI(cfg, profit+step).total - ni.total)/step; })();
+    // Payments on account are based on the Self Assessment bill excluding Class 2.
     return {
       tradingProfit: r2(profit), otherIncome: r2(base), incomeTax: it, class4: ni, total, refund,
-      incomeTaxOnAll: withT.tax, taxDueOnJobAlone: without.tax, payeTaxPaid: r2(paye), payeKnown, payeAdjustment,
+      incomeTaxOnAll: withT.tax, taxDueOnJobAlone: jobAlone.tax, payeTaxPaid: r2(paye), payeKnown, payeAdjustment,
+      lossRelief: lr, lossReliefSaving: lr ? r2(jobAlone.tax - without.tax) : 0, class2: c2,
       effectiveRate: profit>0 ? Math.max(0, it + ni.total)/profit : 0, marginalRate: marginal,
       bandsOnProfit: slices, bandsOnAll: withT.bands, personalAllowanceUsed: withT.personalAllowance, personalAllowanceLostToTaper: paLost,
-      paymentsOnAccount: total > 1000 ? r2(total/2) : 0
+      paymentsOnAccount: (total - c2) > 1000 ? r2((total - c2)/2) : 0
     };
   }
 
@@ -201,21 +236,25 @@
     const byTag = {}; let postageCost = 0, otherExpenses = 0, nonAllowable = 0;
     const trail = { sales: [], purchases: [], expenses: [] };
     (data.items||[]).forEach(it=>{
+      const unitCost = num(it.unitCost);
       (it.sales||[]).forEach(s=>{
-        if(!inRange(s.date, start, end)) return;
-        const g = s.price*s.qty, rf = Math.min(g, s.refunded||0), c = s.qty*it.unitCost;
+        if(!s || !inRange(s.date, start, end)) return;
+        const qty = num(s.qty); if(qty<=0) return;            // a zero/negative quantity isn't a sale
+        const price = Math.max(0, num(s.price));
+        const g = price*qty, rf = Math.min(g, Math.max(0, num(s.refunded))), c = qty*unitCost;
+        s = { date: s.date, qty, price, fees: Math.max(0, num(s.fees)), refunded: rf };
         grossSales += g; refunds += rf; fees += (s.fees||0); cogs += c; unitsSold += s.qty; salesCount++;
         trail.sales.push({ date: s.date, item: it.name, qty: s.qty, revenue: r2(g-rf), fees: r2(s.fees||0), cost: r2(c) });
       });
       if(it.countsAsBought && inRange(it.purchaseDate, start, end)){
-        const v = it.qtyPurchased*it.unitCost; stockBought += v;
-        trail.purchases.push({ date: it.purchaseDate, item: it.name, qty: it.qtyPurchased, cost: r2(v) });
+        const v = Math.max(0, num(it.qtyPurchased))*unitCost; stockBought += v;
+        trail.purchases.push({ date: it.purchaseDate, item: it.name, qty: num(it.qtyPurchased), cost: r2(v) });
       }
-      if(it.countsAsBought && it.inStockQty>0){ inventoryValue += it.inStockQty*it.unitCost; inventoryUnits += it.inStockQty; }
+      if(it.countsAsBought && num(it.inStockQty)>0){ inventoryValue += num(it.inStockQty)*unitCost; inventoryUnits += num(it.inStockQty); }
     });
     (data.imports||[]).forEach(d=>{
-      if(d.outstandingQty>0 && inRange(d.orderDate, start, end)){
-        const v = d.outstandingQty*d.landedPerUnit; importsBought += v;
+      if(num(d.outstandingQty)>0 && inRange(d.orderDate, start, end)){
+        const v = num(d.outstandingQty)*num(d.landedPerUnit); importsBought += v;
         trail.purchases.push({ date: d.orderDate, item: d.name+" (import, not arrived)", qty: d.outstandingQty, cost: r2(v) });
       }
     });
@@ -223,7 +262,8 @@
       if(!inRange(e.date, start, end)) return;
       const tag = String(e.tag||"Other"), a = Number(e.amount)||0;
       byTag[tag] = (byTag[tag]||0) + a;
-      if(excluded.has(tag.toLowerCase())) { nonAllowable += a; return; }
+      // A tag marked "not a business cost" always wins over "postage".
+      if(excluded.has(tag.toLowerCase())) { nonAllowable += a; trail.expenses.push({ date: e.date, tag, amount: r2(a), excluded: true }); return; }
       if(postage.has(tag.toLowerCase())) postageCost += a; else otherExpenses += a;
       trail.expenses.push({ date: e.date, tag, amount: r2(a) });
     });
@@ -265,20 +305,24 @@
   function vatCheck(salesList, asOf, threshold){
     const end = String(asOf).slice(0,10);
     const d = new Date(end+"T00:00:00Z");
-    const s = new Date(d); s.setUTCFullYear(s.getUTCFullYear()-1); s.setUTCDate(s.getUTCDate()+1);
+    // Same day a year earlier (29 Feb -> 28 Feb), then the day after it.
+    const py = d.getUTCFullYear()-1, pm = d.getUTCMonth();
+    const dim = new Date(Date.UTC(py, pm+1, 0)).getUTCDate();
+    const s = new Date(Date.UTC(py, pm, Math.min(d.getUTCDate(), dim))); s.setUTCDate(s.getUTCDate()+1);
     const start = s.toISOString().slice(0,10);
     const s30 = new Date(d); s30.setUTCDate(s30.getUTCDate()-29);
     const start30 = s30.toISOString().slice(0,10);
     let total = 0, last30 = 0;
-    (salesList||[]).forEach(x=>{ if(inRange(x.date, start, end)){ total += x.amount; if(x.date>=start30) last30 += x.amount; } });
-    const pct = threshold>0 ? total/threshold : 0;
-    const level = pct>=1 ? "over" : pct>=0.9 ? "danger" : pct>=0.75 ? "warn" : "ok";
+    (salesList||[]).forEach(x=>{ if(x && inRange(x.date, start, end)){ const a = num(x.amount); total += a; if(String(x.date).slice(0,10)>=start30) last30 += a; } });
+    const thresholdOk = isFinite(threshold) && threshold>0;
+    const pct = thresholdOk ? total/threshold : 0;
+    const level = !thresholdOk ? "unknown" : pct>=1 ? "over" : pct>=0.9 ? "danger" : pct>=0.75 ? "warn" : "ok";
     return { start, end, turnover: r2(total), threshold, percent: pct, headroom: r2(threshold-total), last30: r2(last30),
-      next30Risk: last30 > 0 && last30 >= threshold, level };
+      next30Risk: thresholdOk && last30 > 0 && last30 >= threshold, level };
   }
 
   const api = { TAX_YEARS, REGIONS, taxYearOf, taxYearRange, taxYearQuarters, yearConfig, personalAllowance, incomeTax, class4NI,
-    estimate, finance, taxableProfit, vatCheck, r2 };
+    estimate, lossRelief, finance, taxableProfit, vatCheck, r2 };
   if(typeof module!=="undefined" && module.exports) module.exports = api;
   else root.RestockTax = api;
 })(typeof window!=="undefined" ? window : globalThis);

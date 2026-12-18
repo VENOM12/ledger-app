@@ -8,9 +8,9 @@ function grab(name){
   const end = src.indexOf('\n}\n', m.index);
   return src.slice(m.index, end + 3);
 }
-const names = ['localISO','stripHtmlToText','looksPromotional','recoverMissingDecimal','parseQtyItemPriceTable','parseStackedTotals','classifyEmail'];
+const names = ['localISO','stripHtmlToText','senderPassedDmarc','looksPromotional','parseMoney','isAmazonDomain','definiteCancel','recoverMissingDecimal','parseQtyItemPriceTable','parseStackedTotals','classifyEmail'];
 const mod = { exports: {} };
-new Function('module','exports','require', names.map(grab).join('\n') + '\nmodule.exports={classifyEmail,stripHtmlToText,looksPromotional};')(mod, mod.exports, require);
+new Function('module','exports','require', names.map(grab).join('\n') + '\nmodule.exports={classifyEmail,stripHtmlToText,looksPromotional,parseMoney,senderPassedDmarc,definiteCancel,isAmazonDomain};')(mod, mod.exports, require);
 let simpleParser;
 try { simpleParser = require('mailparser').simpleParser; }
 catch(e) { simpleParser = require(path.resolve(process.env.TEST_DEPS || '.', 'node_modules', 'mailparser')).simpleParser; }

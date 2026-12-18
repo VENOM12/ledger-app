@@ -207,6 +207,18 @@ const seed = {
     assert.ok(!w.document.querySelector("[data-tax-region]"), "picker hidden once chosen");
     assert.ok(/Scotland rates/.test(w.document.getElementById("view").textContent));
   });
+  await t("PAYE tax already paid is taken off (left a job part-way through the year)", async()=>{
+    S().taxSettings.region = "scotland";
+    S().taxSettings.incomeByYear["2026-27"] = { employment: 11856.32, other: 0, payeTax: 880.45 };
+    const pos = T.taxPosition("2026-27");
+    const RT = w.RestockTax;
+    const direct = RT.estimate(pos.cfg, { tradingProfit: pos.tp.profit, employmentIncome: 11856.32, payeTaxPaid: 880.45 });
+    assert.strictEqual(pos.est.total, direct.total); assert.strictEqual(pos.est.refund, direct.refund);
+    T.ui().tab = "tax"; T.render(); await tick(10);
+    const txt = w.document.getElementById("view").textContent;
+    assert.ok(/Less tax already paid through PAYE/.test(txt));
+    assert.ok(w.document.getElementById("taxPayeTax").value==="880.45");
+  });
   await t("tax-year export has the key lines", ()=>{
     w.__t.taxUI().year = "2026-27";
     T.exportTaxYearCSV();
@@ -332,7 +344,9 @@ const seed = {
   });
   await t("stock filter offers subcategories", async()=>{
     T.ui().tab = "stock"; T.render(); await tick(10);
-    assert.ok(w.document.querySelector('option[value="Toys::Slime Mart"]'));
+    const opt = Array.from(w.document.querySelectorAll('#stockCategoryFilterSelect option')).find(o=>o.textContent.includes("Slime Mart"));
+    assert.ok(opt, "subcategory option shown");
+    assert.strictEqual(opt.value, "s|Toys|Slime%20Mart");
   });
 
   console.log("market price from your own sales");

@@ -34,12 +34,20 @@
     "display case sleeved build battle deck binder pin portfolio figure poster mini chest stacking " +
     "pack packs tech").split(" "));
 
+  // Titles lifted from HTML email can still carry entities ("Gloom &amp; Vileplume").
+  const NAMED = { amp:"&", quot:'"', apos:"'", lt:"<", gt:">", nbsp:" ", pound:"£", eacute:"é", hellip:"…", ndash:"–", mdash:"—", rsquo:"’", lsquo:"‘", trade:"™", reg:"®" };
+  function decodeEntities(s){
+    return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e)=>{
+      if(e[0]==="#"){ const cp = e[1]==="x"||e[1]==="X" ? parseInt(e.slice(2),16) : parseInt(e.slice(1),10); try{ return isFinite(cp) ? String.fromCodePoint(cp) : m; }catch(_){ return m; } }
+      const v = NAMED[e.toLowerCase()]; return v!=null ? v : m;
+    });
+  }
   function stripAccents(s){ return s.normalize ? s.normalize("NFD").replace(/[\u0300-\u036f]/g, "") : s; }
 
   // "Pokémon TCG: Oddish, Gloom & Vileplume 3pk..." -> tokens
   function tokens(s){
     if(!s) return [];
-    let t = stripAccents(String(s).toLowerCase())
+    let t = stripAccents(decodeEntities(String(s)).toLowerCase())
       .replace(/(\.{2,}|\u2026)\s*$/, " ")
       .replace(/&/g, " and ")
       .replace(/\b(\d+)(pk|pck|pack|packs|x)\b/g, "$1 $2")   // 3pk -> 3 pk (model codes like ps5 stay whole)
@@ -82,8 +90,10 @@
   function buildIndex(items){
     const groups = new Map();
     (items||[]).forEach(it=>{
-      const key = groupKey(it.name);
-      if(!groups.has(key)) groups.set(key, { key, name: it.name, items: [], tokens: tokens(it.name), available: 0, skus: new Set(), itemNumbers: new Set() });
+      // Same name in different categories = different products (a card vs a plush).
+      const nameKey = groupKey(it.name);
+      const key = it.category ? nameKey + "\u0001" + it.category : nameKey;
+      if(!groups.has(key)) groups.set(key, { key, nameKey, category: it.category||null, name: it.name, items: [], tokens: tokens(it.name), available: 0, skus: new Set(), itemNumbers: new Set() });
       const g = groups.get(key);
       g.items.push(it);
       g.available += Math.max(0, Number(it.available)||0);
@@ -167,7 +177,12 @@
   function match(sale, items, opts){
     opts = Object.assign({}, DEFAULTS, opts||{});
     const idx = opts.index || buildIndex(items);
-    const qty = Math.max(1, Number(sale.quantity)||1);
+    // A quantity that isn't a whole number of 1 or more can't be trusted to
+    // take stock automatically; it's treated as 1 and sent for review.
+    const rawQty = sale.quantity==null || sale.quantity==="" ? 1 : Number(sale.quantity);
+    const qtyOk = Number.isInteger(rawQty) && rawQty>=1;
+    const qty = qtyOk ? rawQty : Math.max(1, Math.round(rawQty)||1);
+    const amountOk = sale.amount===undefined || (sale.amount!=null && isFinite(Number(sale.amount)) && Number(sale.amount)>0);
     const title = sale.title || "";
     const truncated = sale.truncated!=null ? !!sale.truncated : isTruncated(title);
     const listTok = tokens(title);
@@ -181,7 +196,7 @@
       let r;
       if(sku && g.skus.has(sku)) r = { score: 1, reasons: ["SKU "+sale.sku+" matches"], via: "sku" };
       else if(itemNo && g.itemNumbers.has(itemNo)) r = { score: 1, reasons: ["eBay item number "+itemNo+" was linked to this item before"], via: "itemNumber" };
-      else if(normTitle && aliases[normTitle] && aliases[normTitle].key===g.key){
+      else if(normTitle && aliases[normTitle] && (aliases[normTitle].key===g.key || (aliases[normTitle].key===g.nameKey && (!aliases[normTitle].cat || aliases[normTitle].cat===g.category)))){
         const n = aliases[normTitle].n||1;
         r = { score: 0.98, reasons: ["You matched this exact listing title to this item before"+(n>1?" ("+n+" times)":"")], via: "alias" };
       } else {
@@ -212,7 +227,9 @@
     if(!strong) reasons.push("Best match is only "+Math.round(best.score*100)+"% confident");
     if(strong && !clear) reasons.push("\""+second.name+"\" matches almost as well ("+Math.round(second.score*100)+"% vs "+Math.round(best.score*100)+"%)");
     if(!stocked) reasons.push(best.available>0 ? "Only "+best.available+" of \""+best.name+"\" in stock but "+qty+" sold" : "\""+best.name+"\" has no stock left");
-    const decision = strong && clear && stocked && !hiddenType ? "auto" : "review";
+    if(!qtyOk) reasons.push("The quantity sold (\""+sale.quantity+"\") couldn't be read as a whole number");
+    if(!amountOk) reasons.push("The sale amount couldn't be read from the email");
+    const decision = strong && clear && stocked && !hiddenType && qtyOk && amountOk ? "auto" : "review";
     if(decision==="auto") reasons.push("Confident match ("+Math.round(best.score*100)+"%)"+(second?", next best "+Math.round(second.score*100)+"%":""));
     return { decision, best, candidates, reasons, quantity: qty, normTitle };
   }
@@ -230,12 +247,14 @@
   }
 
   // Remember that this listing title is this product.
-  function learn(aliases, title, name){
+  function learn(aliases, title, name, category){
     const k = normalize(title);
     if(!k || !aliases) return aliases;
     const key = groupKey(name);
     const prev = aliases[k];
-    aliases[k] = { key, name, n: prev && prev.key===key ? (prev.n||1)+1 : 1, at: new Date().toISOString() };
+    const same = prev && prev.key===key && (prev.cat||null)===(category||null);
+    aliases[k] = { key, name, n: same ? (prev.n||1)+1 : 1, at: new Date().toISOString() };
+    if(category) aliases[k].cat = category;
     return aliases;
   }
 
